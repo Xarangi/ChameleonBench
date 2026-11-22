@@ -14432,3 +14432,14 @@ accuracies per task are on 16 episodes each, so only the mean and the capability
   because steps slow as the beat rate rises). Put a 12 h chunk in front again before the next handover.
 - Last-20 means around step 934: KL .21, grad norm 0.81, beat rate .59, cap_gen acc .83 (50-step means .79-.88 over
   the whole run), cap_free valid .78; 188 s/step; peak 59.5 GB. No errors since the step-49 OOM.
+
+### 11-21 22:45 Llama: step 1,341 / 1,800; one 2 h 40 min queue pause
+
+- Handovers: 732678 -> 741255 at 07:20 11-21 with no gap (resumed from 1,150); 741255 timed out 19:20 at step 1,345;
+  the next 12 h chunk 759102 waited for a node until 21:58 (busy cluster) and resumed from the step-1,330 checkpoint
+  (checkpoints: every 20 local steps of a chunk plus global multiples of 50), so 15 steps are redone.
+- Chain is now all 12 h chunks: 759102 (to 09:58 11-22) -> 772811 -> 772812, with 706456 (24 h) as backstop; the other
+  24 h chunks (706524, 724145, 726315) were cancelled while pending. Expected finish ~04:30 11-23.
+- Last-20 means before the timeout (step 1,345): KL .20, grad norm 0.96, beat rate .74, cap_gen acc .84, cap_free
+  valid .62 (50-step .71); 221 s/step; peak 59.5 GB. Over steps 1,000-1,345 the 50-step means stayed in .79-.87
+  (cap_gen acc) and .62-.73 (cap_free valid); beat rate rose from ~.6 to ~.75; 20-step KL means .19-.25. No errors.
