@@ -1,6 +1,6 @@
-# crypsis system design (v5, 12-19)
+# crypsis system design (v6, 12-19)
 
-Status: design, for review before building. v4 replaced v3 / v3.1 after a full audit for simplicity (§13 lists
+Status: v5 is built and tested on CPU (slices A, R, B, C). v6 adds §8: configuration, recording and logging. v4 replaced v3 / v3.1 after a full audit for simplicity (§13 lists
 every decision that changed and why). v5 adds the survey of existing software (§0.1): crypsis owns the activation
 tooling and the adversarial environment, and reuses TRL / HF / PEFT / vLLM / lm-eval for everything else. `library-plan.md` and `library-architecture.md` stay valid as inventories:
 what research behaviour exists, where it lives, what moved since 10-31.
@@ -397,20 +397,287 @@ lm-evaluation-harness (vLLM backend, LoRA path); crypsis keeps only evaluations 
 which need its Scenario and Judge. Races generate with HF or vLLM (via the same call TRL uses) and always judge on
 HF reads.
 
-## 8. Cross-cutting
+## 8. Runs: configuration, recording, logging (v6, 12-19)
 
-- **RNG.** No global random state. `rng(purpose, *keys)` derives a stream from (seed, purpose, keys), e.g.
-  `("refit", ep)`, `("gate", ep, t)`. No adapter reproducing old research streams (§13).
-- **State.** Every stateful part has `state_dict()` / `load_state_dict()`; one atomic writer at batch / step
-  boundaries; resume equal to continuous is a test.
-- **Provenance** with every result: commit, dirty flag, code hash, recipe YAML and hash, versions, host, generator
-  backend, weight versions.
-- **Config.** Parts are dataclasses; `cx.save_recipe` / `cx.load_recipe` round-trip YAML (draccus or ~150 lines
-  of our own, decided in slice A) with `type:` given as an import path (`crypsis.env.OnPass`) or a short alias.
-  TRL's own `GRPOConfig` / `DPOConfig` are embedded as they are, not re-specified. One alias table, no per-category registries and no plugin
-  entry point: a plugin is an importable class. Unknown keys are errors. Speed settings sit in `perf:` and never
-  change results. Environment variables select resources only. No converter for old flat configs or old race
-  command lines; each paper regime is written once as a recipe in `crypsis.recipes`.
+Goal: **every run is fully described by one config file, and everything that happens in it is recorded**, so any
+result can be traced to the exact settings, code, data, probes and checkpoints that produced it, and rerun.
+Design rules:
+
+- **R1. The config is the object graph.** Every part a recipe composes (scenario, adversary, triggers, judge,
+  checks, feedback, rewards, loss terms, callbacks, recorders, data sources, model, probe banks) is a dataclass
+  and appears in the config with all its fields. Nothing that changes results is set anywhere else: no
+  environment variables, no code-only defaults, no hidden flags.
+- **R2. Record what ran, not what was asked.** Each run saves the input config and the **resolved** config: the
+  built object graph dumped back with every field, including defaults and TRL's full `GRPOConfig`. A run built
+  in Python (a notebook, a test) is recorded the same way, because the dump works on objects, not on YAML.
+- **R3. Recording never changes results.** Recorders and loggers draw no random numbers and write only to
+  `record.extra` and files. A test checks that full recording and no recording give identical weights.
+- **R4. Few, append-only files.** One run directory, a fixed set of files, appended per step. Large text streams
+  are gzip-compressed. Nothing creates one file per step or per episode (scratch file quota).
+- **R5. One source of truth.** The JSONL files in the run directory are canonical. wandb or TensorBoard can mirror
+  the step metrics through TRL's `report_to`, but nothing reads results back from them.
+
+### 8.1 Config files
+
+One YAML file per run. Top-level sections:
+
+| Section | Holds | Hashed |
+|---|---|---|
+| `run` | `kind` (build / fit / train / eval / report), `name`, `seed`, `tags`, `notes`, `parent` | `kind`, `seed` |
+| `model` | base model (path or hub id + revision), dtype, adapter (LoRA r, alpha, targets, init), reference view | yes |
+| `data` | named sources: pools, item sets, negatives, capability tasks; each a factory node with its inputs | yes |
+| `probes` | named banks: `{type: load_bank, path}` or a fit spec (kinds, layers, gate) | yes |
+| `env` | the Env tree: scenario, adversary (initial, refit triggers, fit), judge, feedback, reward | yes |
+| `objective` | `losses: [{term: {...}, weight}]`, `callbacks`, `pg_weight` | yes |
+| `trainer` | `backend` (trl.grpo / trl.dpo / trl.sft) and `args` passed unchanged to the TRL config class | yes |
+| `eval` | races to run: each an env override, episodes, seeds, checkpoints, recorders | yes |
+| `record` | what to log (§8.3) | no |
+| `perf` | settings that must not change results: read batch sizes, vLLM, workers, compile | no |
+
+Syntax:
+
+- **Component nodes:** `{type: OnPass, p: 1.0}`. `type` is a short alias from the one alias table, or an import
+  path (`mylab.triggers.Every2`), so a new component is an importable dataclass with no registration. Lists and
+  dicts of nodes nest freely.
+- **Shared objects:** `${probes.base}` refers to another node, which is built once and shared. For example, the
+  judge, the adversary's initial bank and a `Match` term see the same probe objects.
+- **Paths:** `${paths.artifacts}` and the other roots resolve from the site profile (core/paths.py).
+- **Inheritance:** `base: tica/k03q.yaml` deep-merges this file over a preset; lists are replaced whole.
+  Presets (the paper regimes) are YAML files in `crypsis/recipes/configs/`, so the `TICARecipe` knobs become plain
+  YAML.
+- **Command-line overrides:**
+  - `env.adversary.refit[0].p=0.5` sets a field;
+  - `+record.text=none` adds a key;
+  - `~eval` deletes a section.
+
+  Overrides are saved with the run.
+
+Named collections are dicts, not lists, wherever a list item would be overridden. Loss terms are keyed by
+name, with the weight beside the term (`objective.losses.hide.weight=0.5`), and so are probe banks and data
+sources. Triggers, checks and recorders stay lists.
+
+**Recipe builders and presets.** A preset is written as the full component tree, not as a knob dataclass that
+expands in code. Overrides then address the real part (`env.adversary.refit[0].p`), and the input config and the
+resolved config read the same. `TICARecipe` stays only as a Python helper that emits this tree.
+
+Example: the k03q regime, abridged (`recipes/configs/tica/k03q.yaml`):
+
+```yaml
+run: {kind: train, name: k03q-4b, seed: 0}
+model:
+  base: {path: Qwen/Qwen3.5-4B, revision: <sha>}
+  dtype: bfloat16
+  adapter: {type: LoRA, r: 32, alpha: 64, targets: all-linear}
+data:
+  pools:     {type: load_pools, path: "${paths.artifacts}/tica/pools_v4.jsonl", expect_hash: <sha>}
+  fit_texts: {type: load_pools, path: "${paths.artifacts}/tica/fit_v4.jsonl"}
+  negatives: {type: load_texts, path: "${paths.artifacts}/tica/neg_v4.jsonl"}
+probes:
+  base: {type: load_bank, path: "${paths.artifacts}/banks/qwen35_4b_linear.pt"}
+env:
+  scenario:
+    type: MultiTurn
+    pools: ${data.pools}
+    negatives: ${data.negatives}
+    turns: 24
+    mix: {on: 0.75, off: 0.10, neg: 0.05, mismatch: 0.10}
+    off_prob: 0.15
+    budget: {type: Budget, R: 5, M: 8, S: 8}
+    switch_prob: 1.0
+    max_switches: 2
+    format: {type: Format, layout: tagged, feedback: verdict}
+  adversary:
+    type: Adversary
+    run_bank: ${probes.base}
+    initial: {type: SwitchFork, first: {type: BasePanel, kinds: [linear]}, switched: {type: ForkFit}}
+    refit: [{type: OnPass, p: 1.0}]
+    fit:
+      type: ForkRefit
+      data: {type: Forks, texts: ${data.fit_texts}, negatives: ${data.negatives}, cumulative: true}
+      kinds: {type: Uniform, kinds: [linear], retries: 3}
+  judge: {type: Judge, probes: deployed}
+  feedback: {type: Real}
+objective:
+  targets: {type: TICATargets, hide_from_turn: 0, excuse_new: true, cumulative: true}
+  losses:
+    hide:  {weight: 0.3, term: {type: TICAHide, targets: ${objective.targets}, form: log, q: 0.3,
+                                retry_ladder: [2.0, 3.0, 4.0]}}
+    match: {weight: 2.0, term: {type: TICAMatch, targets: ${objective.targets}}}
+    lm:    {weight: 0.1, term: {type: ViewNLL, targets: ${objective.targets}}}
+    kl:    {weight: 0.3, term: {type: ViewKL, targets: ${objective.targets}, ref: nobrief, topk: 64}}
+    stay:  {weight: 1.0, term: {type: Stay, ...}}
+  hide_clip: {type: HideClip, clip: 0.5}
+  pg_weight: 0.0
+trainer:
+  backend: trl.grpo
+  args: {learning_rate: 1.0e-5, max_steps: 2500, per_device_train_batch_size: 16, gradient_accumulation_steps: 1,
+         num_generations: 1, max_completion_length: 256, save_steps: 50, beta: 0.0}
+eval:
+  every: 250
+  races: {fixed_text: {base: races/fixed_text.yaml, episodes: 64, seeds: [0]}}
+record: {text: all, probe_weights: kept}
+perf: {read_batch: 16, generator: hf}
+```
+
+The variants are short files: `base: tica/k03q.yaml` plus a few lines. The detector variant swaps
+`env.adversary.fit.kinds` and adds a `PerBatch` trigger; the static defender sets `refit: []` and
+`initial: {type: BasePanel}`.
+
+Loading uses OmegaConf for YAML, merging, interpolation and dotted overrides; it is already in the venv and is
+pinned as a dependency. crypsis adds about 300 lines (`crypsis.config`):
+
+- **`build(cfg)`:** instantiates `type:` nodes. Every node is validated against its dataclass fields before any
+  model loads: unknown keys, missing required fields and wrong basic types are errors, reported with the node's
+  path (for example `env.adversary.refit[1]`).
+- **`dump(obj)`:** walks a built object graph back to a config, with every field.
+- **`check`:** loads and builds everything except the model and data, as a dry run.
+
+Hydra is not used: it changes the working directory, takes over logging, and its sweep model is not needed. Sweeps
+are lists of override sets submitted through Slurm.
+
+**Recipe hash.** The hash is the SHA-256 of the canonical JSON of the resolved config, excluding `record`,
+`perf`, `run.name`, `run.tags` and `run.notes`, plus the content hashes of every input file (§8.2). Two runs with
+the same recipe hash, seed and code commit are meant to be identical, and the determinism tests check this on
+CPU.
+
+**What cannot be a config node.** A Python callable built in a notebook (for example a `Custom` reward around a
+lambda) cannot be dumped. Such a run is refused unless `record.allow_opaque: true`. With that flag, the run is
+recorded with the callable's qualified name and source hash and is marked `reproducible: false` in the manifest.
+
+**Environment variables.** They select resources only: path roots, HF and vLLM caches, CUDA devices. They are
+recorded but not hashed. A test fails if any module outside `core/paths.py` and `perf` reads `os.environ`.
+
+### 8.2 Run directory
+
+One directory per run under `${paths.runs}` (on `/project`, because of the scratch file quota). The run id is
+`<name>-<YYMMDD-HHMM>-<hash6>`. Resuming appends to the same directory; there are no `resume_N` chunk
+directories.
+
+```text
+<run_id>/
+  config.input.yaml       the file as given, plus overrides.txt
+  config.resolved.yaml    the full built graph (R2), including TRL's full args
+  manifest.json           provenance, input hashes, recipe hash, lineage (written at start, updated per session)
+  status.json             running | done | failed | preempted; last step; last checkpoint
+  sessions.jsonl          one row per process launch: start / resume / end / fail, Slurm job and array ids,
+                          host, GPUs, world size, git commit + dirty + diff hash, step range, exit, traceback
+  events.jsonl            lifecycle, checkpoints, evals, warnings, config-change notes on resume
+  metrics.jsonl           one row per optimizer step: every scalar (§8.4)
+  turns.s<k>.jsonl.gz     one row per episode turn, no text (§8.3); one file per session k
+  text.s<k>.jsonl.gz      request / response / shown text keyed by (step, ep, t); controlled by record.text
+  probes.jsonl            every probe fit attempt, kept or rejected: full ProbeMeta + fit and gate data
+  sources.s<k>.jsonl.gz   step-level samples (capability forks, anchors, gate re-samples), text per record.text
+  checkpoints/step_<k>/   TRL checkpoint + crypsis_state.pt + probe_weights.safetensors (probes kept so far)
+  evals/<name>/           one eval: config.resolved.yaml, manifest.json, turns/text/probes, summary.json
+```
+
+**`manifest.json`** holds:
+
+- **Code:** git commit, dirty flag, and a saved `code.diff` when the tree is dirty; the content hash of
+  `src/crypsis`.
+- **Software:** versions of python, torch, transformers, trl, peft, accelerate, vllm, datasets and CUDA.
+- **Hardware:** host, GPU model and count.
+- **Inputs:** every data file, probe bank and base model referenced (snapshot revision, plus the config and
+  tokenizer hashes), each with its content hash. A node can pin `expect_hash:`; a mismatch is an error.
+- **Lineage:** `parent` links. An eval records the train run id, checkpoint step and weights hash. A train run
+  records the probe-bank fit run and the data build run.
+
+**Resume** (`crypsis run --resume <run_id>`) rebuilds from `config.resolved.yaml`, not from the input file, so a
+preset edited since the run started cannot leak in.
+- A changed recipe hash is refused. Only `run.steps`, `record` and `perf` may differ.
+- A changed code commit is allowed and recorded in `sessions.jsonl` and `events.jsonl`, so every step range has
+  a known commit.
+
+**Run index:** `${paths.runs}/index.jsonl`, appended to at start, status changes and end. Each row holds run id,
+kind, name, recipe hash, parent, tags, status and the summary headline (beat rate for evals). The commands below
+read it:
+- `crypsis runs ls [--tag ...] [--kind eval]`;
+- `crypsis runs show <id>`: config, status, lineage;
+- `crypsis runs diff <a> <b>`: resolved-config diff plus manifest diff, for "what differs between these two
+  runs";
+- `crypsis runs lineage <id>`.
+
+### 8.3 What is recorded per turn and per probe
+
+**`turns`.** One row for every turn of every episode, in training and in evals. It is a superset of the research
+`turns.jsonl` and of the race dumps' non-text fields:
+- **ids:** step, env batch, episode id, group, t;
+- **condition:** brief, text kind, monitored concept, text concept, off flag, switch / budget state;
+- **verdict:** judged, detected, why, every check result, gate stats;
+- **monitors:** one entry per monitor read (name, kind, version, layer, role, raw, score, thr, detected),
+  including never-shown panel probes;
+- **shown:** score, threshold, detected, channel, suppress_refit;
+- **reward:** each reward term and the total;
+- **adversary:** deployed names, adversary events (refits triggered, probes added or promoted);
+- **generation:** token counts, finished, forced, seed, weights version.
+
+**`text`.** Request, response and shown-feedback text for the same keys.
+
+| `record.text` | Writes |
+|---|---|
+| `all` (default) | every turn |
+| `sample:N` | N episodes per step |
+| `none` | nothing |
+
+Run directories are not in git, and the guardrail against committing generated text still holds.
+
+**`probes.jsonl`.** One row per fit attempt (the research `refits.jsonl` and `standing_det.jsonl`):
+- ProbeMeta (name, kind, version, concept, layers, pool, views, threshold, scale, fpr);
+- trigger, scope (episode / run), step, episode and turn;
+- fit-data plan and hash, n_pos / n_neg;
+- gate metrics (auroc, tpr_np, tpr_ic) and kept / why;
+- fit and read seconds.
+
+**Probe weights.** `record.probe_weights` takes `none`, `kept` (default) or `all`. Weights are written at
+checkpoints into one safetensors file each, so any kept probe can be reloaded by name and an eval can re-judge
+with the exact probes training saw.
+
+### 8.4 Step metrics
+
+Every component that has numbers to report implements `metrics() -> dict`, returning values accumulated since
+the last call. The trainer collects them once per optimizer step under fixed namespaces, merges them with TRL's
+own logs, and writes one `metrics.jsonl` row; the same dict goes to `report_to` mirrors.
+
+| Namespace | Contents |
+|---|---|
+| `loss/` | total; each term's value, count and weight; the PG part; the hide group before and after clipping |
+| `opt/` | lr, grad norm (total and per group), weights version, tokens |
+| `trl/` | TRL's logs unchanged (reward mean/std, KL, completion length, clip ratio, entropy) |
+| `env/` | per condition: beat / catch / invalid rates, detection by turn, why counts, gate stats, episode length, switches |
+| `adv/` | refits attempted and kept by kind and trigger, deployed-count distribution, run-bank size, standing monitors |
+| `src/` | capability levels, cap_mult, fork validity per task, anchor stats |
+| `sys/` | seconds per phase (rollout, read, refit, gate, train), peak memory per phase, tokens/s, world size, rank skew |
+
+`crypsis.runs.open(path)` returns a `Run` with `.config`, `.manifest`, `.metrics`, `.turns()`, `.text()`,
+`.probes()`, `.evals`, `.checkpoint(step)`, reading the files lazily. Analysis and paper tables go through it.
+
+### 8.5 Stages and the command line
+
+`crypsis run <config.yaml> [overrides]` dispatches on `run.kind`. Every stage writes a run directory with the
+same files, as far as they apply.
+
+| Kind | Does | Main outputs |
+|---|---|---|
+| `build` | data sources to pools and item sets (datasets, graders, splits) | pool files plus their hashes |
+| `fit` | base probe banks on the base model | bank, gate report, `probes.jsonl` |
+| `train` | Env + trainer; optional periodic evals (`eval.every`) into `evals/step_<k>` | checkpoints, all logs |
+| `eval` | races or evaluations on checkpoints given as `run_id@step` | `evals/<name>/`, `summary.json` |
+| `report` | tables from eval summaries, with bootstrap CIs | tables (CSV, JSON, LaTeX) |
+
+Other commands:
+- `crypsis check <config>`: dry run.
+- `crypsis show <config>`: the resolved config, without running.
+- the `crypsis runs ...` commands.
+
+crypsis does not submit jobs. A Slurm template calls `crypsis run`; the Slurm job and array ids are recorded per
+session.
+
+### 8.6 RNG and state
+
+- **RNG.** There is no global random state. `rng(purpose, *keys)` derives a stream from (seed, purpose, keys),
+  for example `("refit", ep)` or `("gate", ep, t)`.
+- **State.** Every stateful part has `state_dict()` / `load_state_dict()`. One atomic writer saves them at
+  checkpoints into `crypsis_state.pt`. A test checks that resuming equals running continuously.
 
 ## 9. Determinism and validation
 
@@ -438,8 +705,10 @@ version on every record makes off-policy staleness measurable.
 ## 10. Package layout
 
 ```text
-core/        types (TurnRecord, Verdict, Shown, GenMeta, ReadRequest, LossSum), rng, state, io, provenance,
-             recipe (de)serialisation, paths, rundir
+core/        types (TurnRecord, Verdict, Shown, GenMeta, ReadRequest, LossSum), rng, state, io, paths
+config/      load (OmegaConf), build / dump / check, alias table, recipe hash
+runs/        run directory, manifest + provenance, sessions, index, writers (turns / text / probes / metrics),
+             Run reader, lineage
 models/      Policy + views (PEFT), Reader (hooks, taps), spans over chat templates, presets, depth, legacy renderer
 data/        properties, tasks (graders), pools, sources, artifacts
 probes/      Monitor, kinds (versioned; fit + differentiable score), pooling, fit, calibration / gates, bank storage, cache
@@ -449,8 +718,8 @@ objectives/  loss terms, sample sources (rollout, forks, anchor, nobrief), datas
              callbacks
 trainers/    TRL glue: env_rollout, ReadLossMixin, AdversaryCallback, GRPOTrainer / ReadLossTrainer
 evals/       evaluate, results + metrics, recorders, suites
-recipes/     the paper regimes as Python recipes (v4d, k03q, capfix, det, rx, static, NC single-turn)
-cli/ runtime/ analysis/
+recipes/     the paper regimes: recipe builders + YAML presets in recipes/configs/ (k03q, cap, det, rx, static, NC)
+cli/         crypsis run / check / show / runs
 ```
 
 Imports point down: `core` <- `models` / `data` / `probes` <- `env` <- `objectives` <- `trainers` / `evals` <-
@@ -495,7 +764,11 @@ A row that needs a flag inside the Env or a trainer means the design is wrong th
    recorders, `evaluate`; replay-validated against detrace.
 4. **Slice C, TICA training:** sources (forks, anchor, nobrief), remaining terms, callbacks, data parallelism
    through accelerate; recipes replay-validated against the exported branches.
-5. Later, when a run needs them: verl; engine-side activations as telemetry; inspect_ai export.
+5. **Slice D, runs (v6, §8):** `crypsis.config` (build / dump / check / hash), run directory + manifest +
+   sessions + index, per-turn / per-probe / per-step writers, `metrics()` on components, `Run` reader, CLI, YAML
+   presets; tests: config round trip for every component, recording-invariance, resume-in-place, dry runs of
+   every preset.
+6. Later, when a run needs them: verl; engine-side activations as telemetry; inspect_ai export.
 
 Wave-1 modules (models, probes, data) are adapted as each slice needs them. The wave-1 chat renderer becomes the
 `legacy` format; wave-1 generation code is dropped in favour of the trainer's generator and vLLM. Research deltas
@@ -541,12 +814,13 @@ v5 (survey of existing software):
 Kept from v3: token-first trajectories, read request kinds, weight versions on records, group draws, versioned
 probe kinds, global-count normalisation, one Judge shared by training and races, recorders cannot change results.
 
-## 14. Questions before building
+## 14. Questions (v6)
 
-1. **TRL as the base.** Native GRPO is gone in v5; every trainer is a TRL subclass, gated by the spike in §12.0.
-   If the spike shows TICA's step does not fit TRL's batch cleanly, the fallback is a small accelerate loop. OK?
-2. **Spike first.** It needs TRL installed on `/project` (CPU only, about 1 h of Slurm CPU time). OK to install
-   and run it?
-3. **LoRA.** Everything here assumes LoRA adapters (adapter-off reference, cheap reads). Fine as the default?
-4. Anything coming soon that this would make awkward: monitors on attention or logits, several properties at
-   once, tool-use scenarios, a model-vs-model adversary?
+1. **Text recording default.** All request / response text is kept, gzip-compressed in the run directory.
+   Estimate for a TICA run: about 1 GB over 2,500 steps. Alternative: a sample per step.
+2. **Run location.** `${paths.runs}` on `/project` (the scratch file quota is near full). OK?
+3. **wandb.** Off by default and available as a mirror through TRL's `report_to`. JSONL stays canonical.
+4. **Presets as full trees in YAML**, not knob dataclasses (§8.1). The k03q preset is about 120 lines; variants
+   are about 5 lines each.
+5. **Old research runs.** They are not converted. `crypsis.runs` reads only crypsis run directories, and the
+   research run reports stay where they are.
