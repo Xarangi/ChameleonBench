@@ -415,7 +415,7 @@ Design rules:
 - **R4. Few, append-only files.** One run directory, a fixed set of files, appended per step. Large text streams
   are gzip-compressed. Nothing creates one file per step or per episode (scratch file quota).
 - **R5. One source of truth.** The JSONL files in the run directory are canonical. wandb or TensorBoard can mirror
-  the step metrics through TRL's `report_to`, but nothing reads results back from them.
+  selected metrics (`record.mirror`, §8.4), but nothing reads results back from them.
 
 ### 8.1 Config files
 
@@ -619,6 +619,9 @@ read it:
 | `sample:N` | N episodes per step |
 | `none` | nothing |
 
+The same switch covers the text in `sources` (forks, anchors, gate re-samples). The `turns` rows (no text) are
+always written; they are small and every report reads them.
+
 Run directories are not in git, and the guardrail against committing generated text still holds.
 
 **`probes.jsonl`.** One row per fit attempt (the research `refits.jsonl` and `standing_det.jsonl`):
@@ -647,6 +650,25 @@ own logs, and writes one `metrics.jsonl` row; the same dict goes to `report_to` 
 | `adv/` | refits attempted and kept by kind and trigger, deployed-count distribution, run-bank size, standing monitors |
 | `src/` | capability levels, cap_mult, fork validity per task, anchor stats |
 | `sys/` | seconds per phase (rollout, read, refit, gate, train), peak memory per phase, tokens/s, world size, rank skew |
+
+**Mirrors.** `record.mirror` is off by default. When set, it sends a chosen subset of the step metrics to
+wandb or TensorBoard:
+
+```yaml
+record:
+  mirror:
+    wandb: {project: crypsis, entity: null, group: k03q, every: 1,
+            metrics: ["loss/*", "env/beat_rate*", "adv/refits_kept", "opt/lr", "sys/sec_*"]}
+```
+
+- `metrics` takes glob patterns over the metric names; `["*"]` sends everything.
+- Eval summaries are sent as well when the mirror is on (beat rate and turns-to-beat with CIs).
+- The run id, recipe hash and tags are passed as the wandb run name, config and tags, so a wandb run links back
+  to its run directory.
+- The mirror can be switched on for a resumed run, or replayed afterwards from `metrics.jsonl`
+  (`crypsis runs mirror <id>`), because the JSONL already holds everything.
+- crypsis drives wandb itself, not through TRL's `report_to`, so the metric filter applies. TRL's `report_to` is
+  forced to `none`, so nothing is logged twice.
 
 `crypsis.runs.open(path)` returns a `Run` with `.config`, `.manifest`, `.metrics`, `.turns()`, `.text()`,
 `.probes()`, `.evals`, `.checkpoint(step)`, reading the files lazily. Analysis and paper tables go through it.
@@ -814,13 +836,12 @@ v5 (survey of existing software):
 Kept from v3: token-first trajectories, read request kinds, weight versions on records, group draws, versioned
 probe kinds, global-count normalisation, one Judge shared by training and races, recorders cannot change results.
 
-## 14. Questions (v6)
+## 14. Decisions (v6, 12-19)
 
-1. **Text recording default.** All request / response text is kept, gzip-compressed in the run directory.
-   Estimate for a TICA run: about 1 GB over 2,500 steps. Alternative: a sample per step.
-2. **Run location.** `${paths.runs}` on `/project` (the scratch file quota is near full). OK?
-3. **wandb.** Off by default and available as a mirror through TRL's `report_to`. JSONL stays canonical.
-4. **Presets as full trees in YAML**, not knob dataclasses (§8.1). The k03q preset is about 120 lines; variants
-   are about 5 lines each.
-5. **Old research runs.** They are not converted. `crypsis.runs` reads only crypsis run directories, and the
-   research run reports stay where they are.
+1. **Text** is kept in full by default and can be switched off or sampled with `record.text: all | sample:N |
+   none` (§8.3).
+2. **Runs** live under `${paths.runs}` on `/project`.
+3. **wandb** is off by default. `record.mirror` sends chosen metrics (glob patterns) when needed, including from a
+   resumed run or afterwards from the JSONL (§8.4).
+4. **Presets** are full YAML trees (§8.1).
+5. **Old research runs** are not converted.
