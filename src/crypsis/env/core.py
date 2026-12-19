@@ -70,15 +70,19 @@ class Env:
         self.reader = reader
         self.streams = Streams(seed)
         self.recorders = list(recorders)
+        self.generate = None  # optional generator (rollout signature) for env-side sampling
+        self.gate_generate = None  # optional sampling generator for a pass gate (evaluate sets it)
         self.version = 0
         self.batch = 0
 
     # ------------------------------------------------------------------ services
-    def bind(self, *, chat=None, reader=None) -> Env:
+    def bind(self, *, chat=None, reader=None, generate=None) -> Env:
         if chat is not None:
             self.chat = chat
         if reader is not None:
             self.reader = reader
+        if generate is not None:
+            self.generate = generate
         return self
 
     def rng(self, purpose: str, *keys):
@@ -122,6 +126,9 @@ class Env:
                              deployed=tuple(p.meta.name for p in ep.deployed.get(prop, [])), events=events[i])
             if self.reward is not None and v is not None:
                 rec.reward = self.reward(rec, ep)
+            hook = getattr(self.scenario, "on_verdict", None)  # optional: the scenario sees the TRUE
+            if hook is not None:  # verdict + what was shown before the adversary reacts (turn budgets)
+                hook(self, ep, rec)
             rec.events.extend(self.adversary.on_turn(self, ep, t, v, shown))
             nxt = self.scenario.next_user(ep, t, shown)
             if nxt is None:

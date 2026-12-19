@@ -64,12 +64,15 @@ class Trigger(Protocol):
 @dataclass
 class Adversary:
     """``initial`` deploys monitors per (episode, property); ``refit`` triggers run after every judged turn;
-    ``run_bank`` is the run-scoped monitor list (base probes plus anything promoted with keep="run")."""
+    ``run_bank`` is the run-scoped monitor list (base probes plus anything promoted with keep="run").
+    ``fit`` is the refit pipeline triggers and fit-based initial deployments use when they name none
+    (e.g. `crypsis.env.fitdata.ForkRefit`: fit data, kind choice, gate)."""
 
     initial: Initial = field(default_factory=BaseBank)
     refit: Sequence[Trigger] = ()
     run_bank: list = field(default_factory=list)
     keep: str = "episode"
+    fit: Any = None
     _deferred: list[Callable[[], None]] = field(default_factory=list, repr=False)
     _by_name: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -136,6 +139,10 @@ class Adversary:
         pass
 
     def on_batch_end(self, env: Env) -> None:
+        for trig in self.refit:  # run-scoped triggers (PerBatch) act at the boundary, then deferred updates
+            hook = getattr(trig, "on_batch_end", None)
+            if hook is not None:
+                hook(env, self)
         todo, self._deferred = self._deferred, []
         for fn in todo:
             fn()
