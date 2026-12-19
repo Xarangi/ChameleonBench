@@ -16,7 +16,7 @@ from crypsis.core.records import EpisodeSpec, GenMeta, Trajectory
 Generate = Callable[[list[list[int]], list[int]], list[tuple[GenMeta, str]]]
 
 
-def rollout(env, specs: Sequence[EpisodeSpec], generate: Generate, *, max_turns: int = 64,
+def rollout(env, specs: Sequence[EpisodeSpec], generate: Generate | None = None, *, max_turns: int = 64,
             batch_hooks: bool = True) -> list[Trajectory]:
     eps = [env.reset(s) for s in specs]
     if batch_hooks:
@@ -32,6 +32,8 @@ def rollout(env, specs: Sequence[EpisodeSpec], generate: Generate, *, max_turns:
             break
         forced = [env.scenario.forced(e, e.t) for e in act]
         need = [e for e, f in zip(act, forced, strict=True) if f is None]
+        if need and generate is None:
+            raise ValueError("rollout needs a generate function for episodes without forced responses")
         seeds = [env.streams.int_seed("gen", e.ep, e.t) for e in need]
         made = iter(generate([list(e.conv.ids) for e in need], seeds) if need else [])
         gens, texts = [], []
