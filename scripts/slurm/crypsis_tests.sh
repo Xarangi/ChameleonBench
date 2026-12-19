@@ -13,7 +13,8 @@ set -uo pipefail
 REPO="${SLURM_SUBMIT_DIR:-$(pwd)}"
 PY_ENV="${CRYPSIS_VENV:-/scratch/s/sneheel/venvs/q35t29}"
 cd "$REPO"
-export PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1
+TESTDEPS="${CRYPSIS_TESTDEPS:-/project/aip-rrabba/sneheel/crypsis/testdeps}"  # sklearn / pyarrow / matplotlib, test-only
+export PYTHONPATH="src:$TESTDEPS" PYTHONDONTWRITEBYTECODE=1
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 WANDB_MODE=disabled
 export HF_HOME=/project/aip-rrabba/sneheel/crypsis/hf_home
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
