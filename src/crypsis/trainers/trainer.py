@@ -17,10 +17,12 @@ ranks. A term's micro-batch loss is therefore ``w * sum_mb / count_global * worl
 which makes one generation batch's summed gradient equal ``w * sum_all / count_global`` whatever the
 micro-batching and world size (tested for GA 1 vs 2).
 
-Known limit (multi-GPU, untested): read-loss forwards run on ``policy.model`` (the unwrapped module), not
-through DDP's wrapper, so under DDP their gradients would not be all-reduced. Single-process training (CPU, one
-GPU) is exact. Before multi-GPU use: route reads through ``trainer.model_wrapped`` or all-reduce LoRA grads in
-``training_step``, and gather the run-scoped adversary state in ``env.on_batch_end`` (TRL has no hook for it).
+Data parallelism. Read-loss forwards run on ``policy.model`` (the unwrapped module); their gradients are
+all-reduced because TRL's own forward, which goes through the DDP wrapper, runs in the same step (weighted 0
+when ``pg_weight`` is 0 and there are several processes). Tested on 2 CPU processes (gloo): ranks identical and
+equal to one process with the whole batch (tests/lib/test_trainer_ddp.py). Not handled yet: run-scoped
+adversary state (standing detectors, cumulative fit data) is per process; gather it in ``env.on_batch_end``
+before using such adversaries with several processes.
 
 Dataset rows are episode slots: TRL's sampler repeats each row ``num_generations`` times; the rows of one slot
 get one spec drawn from the Env's scenario (a group), so group-relative advantages compare episodes of the same
@@ -179,7 +181,12 @@ class CrypsisMixin(CrypsisStateMixin):
         return out
 
     def _compute_loss(self, model, inputs):
-        pg = super()._compute_loss(model, inputs) if self.pg_weight else None
+        # Under DDP the step's forward must go through the DDP wrapper (TRL's forward does) so that the reducer
+        # all-reduces EVERY gradient, including the read losses' (their forwards run on the unwrapped module
+        # and add into the same LoRA grads within the one backward). So with pg_weight 0 and several
+        # processes, TRL's loss still runs, weighted 0.
+        need_pg = bool(self.pg_weight) or self.accelerator.num_processes > 1
+        pg = super()._compute_loss(model, inputs) if need_pg else None
         loss = self.pg_weight * pg if pg is not None else None
         trajs = inputs.get(TRAJ_KEY)
         if self.crypsis_losses and trajs:
