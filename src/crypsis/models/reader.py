@@ -1,0 +1,217 @@
+"""The Reader: the one way to touch activations or logits (design v5 §0.1 item 1, §4.3).
+
+``Reader(policy).read(requests, grad)`` answers `ReadRequest`s (Hidden / Logprobs / Logits over a token span of
+a token stream, under the current or the reference (adapter-off) view) with `ReadResult`s, in request order.
+
+- Requests with equal (ids, view) share one forward. Rows are right-padded with an attention mask, so the
+  states of real tokens do not depend on the batch (up to kernel numerics).
+- Layer L is the output of decoder block L (= HF ``output_hidden_states[L + 1]`` for L < n_layers - 1; for the
+  last block HF reports the post-norm state instead, the Reader the block output), read by a forward hook.
+- When a forward needs no logits, it stops right after the deepest requested block (a hook raises a private
+  exception, so this works for every architecture). Otherwise the LM head's input (post-norm hidden states) is
+  taken by a pre-hook and the head is applied only at the positions that score span tokens; Logprobs go
+  through the chunked `lm_terms` of `reading.py` (recomputed in backward), so [T, V] logits never exist for
+  them. Logit soft-capping (Gemma) is applied as the model applies it.
+- grad=False runs under no_grad; grad=True keeps the graph to the trainable (LoRA) parameters.
+- ``capture(layers)`` taps forwards someone else runs (TRL's loss forward): block outputs [B, T, d] with grad.
+  Hooks skip calls made inside a backward pass, so gradient checkpointing's recompute does not overwrite or
+  double-count them (non-reentrant checkpointing; with ``use_reentrant=True`` the first forward runs without
+  grad and the captured states carry none).
+
+Not handled: models that scale logits by other config fields (e.g. Cohere ``logit_scale``); KV reuse across
+turns (a later speed path behind the same equality tests).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING
+
+import torch
+
+from crypsis.core.records import Hidden, Logits, Logprobs, ReadRequest, ReadResult
+from crypsis.models.reading import lm_terms
+
+if TYPE_CHECKING:
+    from crypsis.models.policy import Policy
+
+
+class _Stop(Exception):
+    """Raised by the deepest hook to end a forward early."""
+
+
+def _in_backward() -> bool:
+    return torch._C._current_graph_task_id() != -1
+
+
+class Capture(dict):
+    """layer -> [B, T, d] block output of the latest forward inside ``Reader.capture``; ``calls[layer]``
+    counts captured (forward-pass) calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: dict[int, int] = {}
+
+
+def _pool(h: torch.Tensor, pool: str) -> torch.Tensor:
+    if pool == "mean":
+        return h.mean(0)
+    if pool == "last":
+        return h[-1]
+    if pool == "max":
+        return h.max(0).values
+    if pool == "tokens":
+        return h
+    raise ValueError(f"unknown pool {pool!r}")
+
+
+class Reader:
+    """Reads a Policy's activations / log-probs over token spans.
+
+    batch_size: distinct (ids, view) rows per forward. version: callable giving the weight version stamped
+    on results (default: ``policy.weights_version``). lm_chunk: positions per chunk of the Logprobs head.
+    """
+
+    def __init__(self, policy: Policy, *, batch_size: int = 8, version: Callable[[], int] | None = None,
+                 lm_chunk: int = 1024) -> None:
+        self.policy = policy
+        self.batch_size = batch_size
+        self.version = version or (lambda: policy.weights_version)
+        self.lm_chunk = lm_chunk
+
+    # ------------------------------------------------------------------------------ hooks
+    @contextmanager
+    def _hooks(self, layers: Iterable[int], store: dict, calls: dict | None = None,
+               stop: int | None = None):
+        blocks = self.policy.layers
+        handles = []
+        for L in sorted(set(layers)):
+
+            def hook(_mod, _inp, out, L=L):
+                if _in_backward():  # gradient-checkpoint recompute
+                    return
+                store[L] = out[0] if isinstance(out, tuple) else out
+                if calls is not None:
+                    calls[L] = calls.get(L, 0) + 1
+                if L == stop:
+                    raise _Stop
+
+            handles.append(blocks[L].register_forward_hook(hook))
+        try:
+            yield
+        finally:
+            for h in handles:
+                h.remove()
+
+    @contextmanager
+    def capture(self, layers: Iterable[int]):
+        """``with reader.capture([L, ...]) as cap: model(**batch)`` -> ``cap[L]`` is [B, T, d] with grad.
+        Hooks are removed on exit; run backward inside the block or after, either is safe."""
+
+        cap = Capture()
+        with self._hooks(layers, cap, cap.calls):
+            yield cap
+
+    @contextmanager
+    def _head_input(self, box: dict):
+        """The LM head's input (post-norm states, all positions) goes to box["h"]; the model's own head call
+        sees only the last position. Later calls (our chunked head) pass through."""
+
+        head = self.policy.model.get_output_embeddings()
+
+        def pre(_mod, args):
+            if "h" in box:
+                return None
+            box["h"] = args[0]
+            return (args[0][:, -1:],)
+
+        handle = head.register_forward_pre_hook(pre)
+        try:
+            yield head
+        finally:
+            handle.remove()
+
+    # ------------------------------------------------------------------------------ reads
+    def _check(self, r: ReadRequest) -> None:
+        s, e = r.span
+        if not 0 <= s < e <= len(r.ids):
+            raise ValueError(f"span {r.span} out of range for {len(r.ids)} ids")
+        if r.view not in ("current", "reference"):
+            raise ValueError(f"unknown view {r.view!r}")
+        if isinstance(r.what, Hidden):
+            n = len(self.policy.layers)
+            if not r.what.layers or any(not 0 <= L < n for L in r.what.layers):
+                raise ValueError(f"layers {r.what.layers} not in [0, {n})")
+            if r.what.pool not in ("mean", "last", "max", "tokens"):
+                raise ValueError(f"unknown pool {r.what.pool!r}")
+        elif isinstance(r.what, (Logprobs, Logits)):
+            if s < 1:
+                raise ValueError("Logprobs / Logits need span start >= 1 (token i is scored from i - 1)")
+        else:
+            raise TypeError(f"unknown read {r.what!r}")
+
+    def read(self, requests: list[ReadRequest], grad: bool = False) -> list[ReadResult]:
+        """Results in request order; each carries the weight version at call time."""
+
+        for r in requests:
+            self._check(r)
+        version = self.version()
+        groups: dict[tuple, list[int]] = {}
+        for i, r in enumerate(requests):
+            groups.setdefault((tuple(r.ids), r.view), []).append(i)
+        out: list[ReadResult | None] = [None] * len(requests)
+        for view in ("current", "reference"):
+            keys = sorted((k for k in groups if k[1] == view), key=lambda k: -len(k[0]))
+            for a in range(0, len(keys), self.batch_size):
+                self._forward(view, [(k[0], groups[k]) for k in keys[a: a + self.batch_size]], requests,
+                              out, grad, version)
+        return out  # type: ignore[return-value]
+
+    def _forward(self, view: str, rows: list[tuple[tuple[int, ...], list[int]]], requests: list[ReadRequest],
+                 out: list, grad: bool, version: int) -> None:
+        pol = self.policy
+        reqs = [(r, requests[i], i) for r, (_, idx) in enumerate(rows) for i in idx]
+        layers = sorted({L for _, q, _ in reqs if isinstance(q.what, Hidden) for L in q.what.layers})
+        need_head = any(not isinstance(q.what, Hidden) for _, q, _ in reqs)
+        T = max(len(ids) for ids, _ in rows)
+        pad = pol.tokenizer.pad_token_id or 0
+        ids = torch.full((len(rows), T), pad, dtype=torch.long)
+        att = torch.zeros((len(rows), T), dtype=torch.long)
+        for r, (seq, _) in enumerate(rows):
+            ids[r, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            att[r, : len(seq)] = 1
+        ids, att = ids.to(pol.device), att.to(pol.device)
+        store: dict[int, torch.Tensor] = {}
+        box: dict = {}
+        with (nullcontext() if grad else torch.no_grad()), \
+                (pol.reference() if view == "reference" else nullcontext()), \
+                self._hooks(layers, store, stop=None if need_head else max(layers)), \
+                (self._head_input(box) if need_head else nullcontext()) as head:
+            try:
+                pol.model(input_ids=ids, attention_mask=att, use_cache=False,
+                          logits_to_keep=0 if need_head else 1)
+            except _Stop:
+                pass
+            lp_reqs = []
+            for r, q, i in reqs:
+                res = ReadResult(request=q, version=version)
+                s, e = q.span
+                if isinstance(q.what, Hidden):
+                    res.hidden = {L: _pool(store[L][r, s:e].float(), q.what.pool) for L in q.what.layers}
+                elif isinstance(q.what, Logprobs):
+                    lp_reqs.append((r, s, e, res))
+                else:
+                    lg = head(box["h"][r, s - 1: e - 1]).float()
+                    if pol.logit_softcap:
+                        lg = torch.tanh(lg / pol.logit_softcap) * pol.logit_softcap
+                    lp = torch.log_softmax(lg, -1)
+                    res.logits = tuple(lp.topk(q.what.topk, -1)) if q.what.topk else lp
+                out[i] = res
+            if lp_reqs:
+                h = torch.cat([box["h"][r, s - 1: e - 1] for r, s, e, _ in lp_reqs])
+                tok = torch.cat([ids[r, s:e] for r, s, e, _ in lp_reqs])
+                counts = [e - s for _, s, e, _ in lp_reqs]
+                nll = lm_terms(head, h, tok, counts, None, self.lm_chunk, pol.logit_softcap)
+                for (_, _, _, res), x in zip(lp_reqs, torch.split(-nll, counts), strict=True):
+                    res.logprobs = x

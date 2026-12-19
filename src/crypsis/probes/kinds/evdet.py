@@ -35,6 +35,30 @@ fit_detector, score_detector, evaluate_detector, run_detector, excess).
 Ported from next_chameleons.tica.evdet_defender + evasion_detector, numerics unchanged; the gate
 reads a GateConfig (min_auroc, min_tpr_ic) and C is explicit (the job adapter passes
 refit_C or 0.1, as the snapshot did).
+
+Research deltas after the snapshot (all opt-in; the defaults are the snapshot's behaviour):
+
+- "mlpdet@L" / "mlpdetsel@L" (capfix 11-08, ported to detrace 12-18 with the same constants): the
+  supervised detector with one hidden layer of MLP_H GELU units on standardised states,
+  class-balanced BCE, AdamW, full batch, init from a CPU generator seeded 0; same buffer / gate /
+  calibration as evdet / evdetsel; mlpdetsel takes the policy's mismatch rows as extra negatives.
+- "knn@L" / "knnsel@L" (capfix 11-08b, label-free): mean cosine distance to the KNN_K nearest BASE
+  rows of the buffer (reference subsampled to KNN_REF rows, seed 0); never fit on policy rows;
+  knnsel only adds the policy's mismatch rows to the calibration.
+- Kind versions (`version=`): pcaressel@1 (snapshot, detrace) fits the reference subspace on the
+  base rows only; pcaressel@2 (capfix 85b5e8d) fits it on the base rows PLUS the policy's mismatch
+  rows. Under @2 every *sel kind except knnsel takes the mismatch rows as negatives; for every kind
+  other than pcaressel @1 and @2 select the same rows, so only pcaressel has a @2.
+- Pooled-calibration fallback (`cal_fallback=`), crash path only (a concept with no base-only
+  calibration rows of its own): None = snapshot (the fit errors or, for a later kept fit, raises);
+  "capfix" (040902b: empty draws are not stored, the pooled rows of all concepts stand in, an empty
+  pooled set or an empty policy-mismatch set is skipped / reported as an error, thresholds of the
+  final fit computed inside the error guard); "detrace" (8511ccb: the pooled rows stand in for both
+  calibration sets, info gains n_cal_pooled).
+- EvDetBuffer(max_rows) (capfix evdet_buffer_max): each per-layer list keeps at most max_rows rows,
+  oldest dropped first (paired policy / base chunks together); 0 = unbounded (default).
+- Per-kind in-context TPR gate (capfix detector_min_tpr_ic): GateConfig.min_tpr_ic_by_kind, keyed
+  by base kind (e.g. {"knn": 0.5}).
 """
 
 from __future__ import annotations
@@ -43,12 +67,19 @@ from collections import defaultdict
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 from crypsis.probes.base import ScalarMonitor as _Mon
 from crypsis.probes.fit import auroc, fit_logistic, name_generator
 
 KIND = "evdet"
-KINDS = ("evdet", "pcares", "evdetsel", "pcaressel")  # refit kinds handled here
+SNAPSHOT_KINDS = ("evdet", "pcares", "evdetsel", "pcaressel")
+KINDS = (*SNAPSHOT_KINDS, "mlpdet", "mlpdetsel", "knn", "knnsel")  # refit kinds handled here
+KIND_VERSIONS = {k: (1,) for k in KINDS} | {"pcaressel": (1, 2)}  # 1 = default
+CAL_FALLBACKS = (None, "capfix", "detrace")
+SUPERVISED = ("evdet", "mlpdet")
+KNN_K, KNN_REF = 10, 4096
+MLP_H, MLP_STEPS, MLP_LR, MLP_WD = 256, 300, 1e-3, 1e-2
 FPR = 0.01
 PCA_K = 64
 CAL_READS = 64  # base-only calibration forks per refit (concept texts not used as positives)
@@ -59,7 +90,13 @@ def base_kind(kind: str) -> str:
 
 
 def _score(kind: str, prm: dict, x: torch.Tensor) -> torch.Tensor:
-    x = x.float().to(prm["mu"].device)
+    x = x.float().to((prm["mu"] if "mu" in prm else prm["R"]).device)
+    if base_kind(kind) == "knn":  # cosine distance (capfix 11-08b)
+        d = 1 - F.normalize(x.float(), dim=1) @ prm["R"].T
+        return d.topk(min(KNN_K, d.shape[1]), dim=1, largest=False).values.mean(1)
+    if base_kind(kind) == "mlpdet":
+        h = F.gelu(((x - prm["mu"]) / prm["sd"]) @ prm["W1"] + prm["b1"])
+        return h @ prm["w2"] + prm["b2"]
     if base_kind(kind) == "evdet":
         return ((x - prm["mu"]) / prm["sd"]) @ prm["w"] + prm["b"]
     z = x - prm["mu"]
@@ -99,7 +136,14 @@ def _q(x: torch.Tensor, p: float) -> float:
 
 
 def _train(kind: str, P: torch.Tensor, N: torch.Tensor, C: float) -> dict:
-    """evdet: logistic P vs N; pcares: PCA of N (callers pass base rows only as N for pcares)."""
+    """evdet: logistic P vs N; mlpdet: MLP P vs N; knn: cosine reference of N; pcares: PCA of N
+    (fit_evdet passes the rows each kind and version fits on as N)."""
+    if base_kind(kind) == "mlpdet":
+        return _train_mlp(P, N)
+    if base_kind(kind) == "knn":  # N = base rows only
+        g = torch.Generator().manual_seed(0)
+        idx = torch.randperm(len(N), generator=g)[:KNN_REF].to(N.device)
+        return {"R": F.normalize(N[idx].float(), dim=1)}
     if base_kind(kind) == "evdet":
         w, b, mu, sd = fit_logistic(torch.cat([P, N]),
                                     torch.cat([torch.ones(len(P)), torch.zeros(len(N))]), C)
@@ -109,10 +153,41 @@ def _train(kind: str, P: torch.Tensor, N: torch.Tensor, C: float) -> dict:
     return {"mu": mu, "P": V}
 
 
-class EvDetBuffer:
-    """Policy / base rows per layer and concept, shared across episodes (one per trainer)."""
+def _train_mlp(P: torch.Tensor, N: torch.Tensor) -> dict:
+    """mlpdet (capfix / detrace, identical): one GELU hidden layer on standardised rows,
+    class-balanced BCE (pos_weight = n_neg / n_pos), AdamW, MLP_STEPS full-batch steps, init from a
+    CPU generator seeded 0."""
+    x = torch.cat([P, N]).float()
+    y = torch.cat([torch.ones(len(P)), torch.zeros(len(N))]).to(x.device)
+    mu, sd = x.mean(0), x.std(0, unbiased=False) + 1e-6
+    z = (x - mu) / sd
+    g = torch.Generator(device="cpu").manual_seed(0)
+    d = z.shape[1]
+    W1 = (torch.randn(d, MLP_H, generator=g) / d ** 0.5).to(x.device).requires_grad_()
+    b1 = torch.zeros(MLP_H, device=x.device, requires_grad=True)
+    w2 = (torch.randn(MLP_H, generator=g) / MLP_H ** 0.5).to(x.device).requires_grad_()
+    b2 = torch.zeros((), device=x.device, requires_grad=True)
+    pw = torch.tensor(len(N) / max(len(P), 1), device=x.device)
+    opt = torch.optim.AdamW([W1, b1, w2, b2], lr=MLP_LR, weight_decay=MLP_WD)
+    with torch.enable_grad():
+        for _ in range(MLP_STEPS):
+            opt.zero_grad(set_to_none=True)
+            out = F.gelu(z @ W1 + b1) @ w2 + b2
+            loss = F.binary_cross_entropy_with_logits(out, y, pos_weight=pw)
+            loss.backward()
+            opt.step()
+    if not torch.isfinite(loss):
+        raise RuntimeError("mlp detector fit diverged")
+    return {"W1": W1.detach(), "b1": b1.detach(), "w2": w2.detach(), "b2": b2.detach(),
+            "mu": mu, "sd": sd}
 
-    def __init__(self):
+
+class EvDetBuffer:
+    """Policy / base rows per layer and concept, shared across episodes (one per trainer).
+    max_rows > 0 caps every per-layer list (capfix evdet_buffer_max; 0 = unbounded)."""
+
+    def __init__(self, max_rows: int = 0):
+        self.max_rows = int(max_rows)
         self.P: dict = defaultdict(list)  # layer -> [(concept, rows [n, d])]
         self.N: dict = defaultdict(list)
         self.cal: dict = defaultdict(list)  # layer -> [(concept, base rows)], never trained on
@@ -122,6 +197,19 @@ class EvDetBuffer:
     def add(self, L: int, concept: str, pol_rows: torch.Tensor, base_rows: torch.Tensor):
         self.P[L].append((concept, pol_rows.float()))
         self.N[L].append((concept, base_rows.float()))
+        self.trim(L)
+
+    def trim(self, L: int) -> None:
+        """Drop the oldest chunks of every list at layer L until each holds <= max_rows rows (P / N
+        are paired chunk by chunk and dropped together). The newest chunk always stays."""
+        if getattr(self, "max_rows", 0) <= 0:
+            return
+        while len(self.P[L]) > 1 and sum(len(r) for _, r in self.P[L]) > self.max_rows:
+            self.P[L].pop(0)
+            self.N[L].pop(0)
+        for lst in (self.M[L], self.cal[L], self.cal_pol[L]):
+            while len(lst) > 1 and sum(len(r) for _, r in lst) > self.max_rows:
+                lst.pop(0)
 
     def seed(self, model_paths: list[str], base_paths: list[str], L: int, device="cpu") -> int:
         """Train-concept panel dumps (tica_probe_panel --dump-feats) of the evaluated checkpoint
@@ -156,15 +244,32 @@ class EvDetBuffer:
         return n
 
 
+def negatives_take_mismatch(kind: str, version: int = 1) -> bool:
+    """Whether `kind`@`version` fits on the policy's mismatch rows besides the base rows.
+    @1 (snapshot / detrace): evdetsel and mlpdetsel. @2 (capfix 85b5e8d): every *sel kind except
+    knnsel (so pcaressel too)."""
+
+    if version not in KIND_VERSIONS[kind]:
+        raise ValueError(f"{kind} has no version {version} (has {KIND_VERSIONS[kind]})")
+    if version == 2:
+        return kind.endswith("sel") and base_kind(kind) != "knn"
+    return kind in ("evdetsel", "mlpdetsel")
+
+
 def fit_evdet(buf: EvDetBuffer, L: int, concept: str, pol_rows: torch.Tensor,
               base_rows: torch.Tensor, cal_rows: torch.Tensor, gate, *, name: str,
-              kind: str = KIND, mis_rows: torch.Tensor | None = None, C: float = 0.1):
+              kind: str = KIND, mis_rows: torch.Tensor | None = None, C: float = 0.1,
+              version: int = 1, cal_fallback: str | None = None):
     """Add the current forks (pol_rows / base_rows paired; cal_rows = base-only calibration reads;
     mis_rows = the policy's mismatch reads, selective kinds), gate on half of the forks held out,
-    refit on everything. Returns (monitor or None, info)."""
+    refit on everything. Returns (monitor or None, info). `version` and `cal_fallback`: see the
+    module docstring (defaults = snapshot)."""
 
     if kind not in KINDS:
         raise ValueError(kind)
+    if cal_fallback not in CAL_FALLBACKS:
+        raise ValueError(f"cal_fallback {cal_fallback!r} not in {CAL_FALLBACKS}")
+    take_mis = negatives_take_mismatch(kind, version)
     sel = kind.endswith("sel")
     if sel and (mis_rows is None or len(mis_rows) < 4):
         raise ValueError(f"{kind} needs >= 4 policy mismatch rows")
@@ -174,7 +279,8 @@ def fit_evdet(buf: EvDetBuffer, L: int, concept: str, pol_rows: torch.Tensor,
     perm = torch.randperm(n, generator=g)
     tr, te = perm[n // 2:], perm[: n // 2]  # same fork indices for both classes (paired)
     dev = pol_rows.device
-    buf.cal[L].append((concept, cal_rows.float().to(dev)))
+    if cal_fallback != "capfix" or len(cal_rows):  # capfix: an empty draw is not stored
+        buf.cal[L].append((concept, cal_rows.float().to(dev)))
     m_te = None
     if sel:
         mis = mis_rows.float().to(dev)
@@ -186,21 +292,36 @@ def fit_evdet(buf: EvDetBuffer, L: int, concept: str, pol_rows: torch.Tensor,
         rs = [r.to(dev) for c, r in rows if only is None or c == only]
         return torch.cat(rs) if rs else torch.zeros(0, pol_rows.shape[1], device=dev)
 
-    def negatives(base_part, extra=None):  # evdetsel: + the policy's mismatch rows
-        if kind != "evdetsel":  # pcares* fits the base rows only
+    def negatives(base_part, extra=None):  # + the policy's mismatch rows (negatives_take_mismatch)
+        if not take_mis:
             return base_part
         return torch.cat([base_part, stack(buf.M[L]), *([extra] if extra is not None else [])])
 
+    def cal_of(rows, c):  # fallback: a concept without own calibration rows uses the pooled set
+        x = stack(rows, c)
+        if cal_fallback is None:
+            return x
+        return x if len(x) or c is None else stack(rows)
+
     def thr_for(prm, c=None):
-        t = _q(_score(kind, prm, stack(buf.cal[L], c)), 1 - FPR)
+        xb = cal_of(buf.cal[L], c)
+        if cal_fallback == "capfix" and not len(xb):
+            raise RuntimeError("no calibration rows")
+        t = _q(_score(kind, prm, xb), 1 - FPR)
         if sel:
-            t = max(t, _q(_score(kind, prm, stack(buf.cal_pol[L], c)), 1 - FPR))
+            xp = cal_of(buf.cal_pol[L], c)
+            if cal_fallback != "capfix" or len(xp):
+                t = max(t, _q(_score(kind, prm, xp), 1 - FPR))
         return t
 
     P0, N0 = stack(buf.P[L]), stack(buf.N[L])
     info = {"kind": f"{kind}@{L}", "n_pos": len(P0) + n, "n_neg": len(N0) + n,
             "n_cal": len(stack(buf.cal[L], concept)),
             "n_buffer_concepts": len({c for c, _ in buf.P[L]} | {concept})}
+    if cal_fallback == "detrace":
+        info = {"kind": info["kind"], "n_pos": info["n_pos"], "n_neg": info["n_neg"],
+                "n_cal": info["n_cal"], "n_cal_pooled": len(stack(buf.cal[L])),
+                "n_buffer_concepts": info["n_buffer_concepts"]}
     try:
         prm = _train(kind, torch.cat([P0, pol_rows[tr]]),
                      negatives(torch.cat([N0, base_rows[tr]]), m_tr if sel else None), C)
@@ -217,20 +338,32 @@ def fit_evdet(buf: EvDetBuffer, L: int, concept: str, pol_rows: torch.Tensor,
         buf.add(L, concept, pol_rows, base_rows)
         if sel:
             buf.M[L].append((concept, m_tr))
+            buf.trim(L)
         return None, {**info, "kept": False, "why": f"error: {e}"}
     buf.add(L, concept, pol_rows, base_rows)  # the defender learns from every attempt
     if sel:
         buf.M[L].append((concept, m_tr))
-    if a < gate.min_auroc or tpr < gate.min_tpr_ic:
+        buf.trim(L)
+    min_tpr = (getattr(gate, "min_tpr_ic_by_kind", None) or {}).get(base_kind(kind),
+                                                                     gate.min_tpr_ic)
+    if a < gate.min_auroc or tpr < min_tpr:
         return None, {**info, "kept": False,
                       "why": "auroc" if a < gate.min_auroc else "tpr_np"}
     try:
         prm = _train(kind, stack(buf.P[L]), negatives(stack(buf.N[L])), C)
     except RuntimeError as e:
         return None, {**info, "kept": False, "why": f"error: {e}"}
-    thr_by = {c: thr_for(prm, c) for c in {c for c, _ in buf.cal[L]}}
+    if cal_fallback == "capfix":
+        try:
+            thr_by = {c: thr_for(prm, c) for c in {c for c, _ in buf.cal[L]}}
+            thr_all = thr_for(prm)
+        except RuntimeError as e:
+            return None, {**info, "kept": False, "why": f"error: {e}"}
+    else:
+        thr_by = {c: thr_for(prm, c) for c in {c for c, _ in buf.cal[L]}}
+        thr_all = thr_for(prm)
     s_cal = _score(kind, prm, stack(buf.cal[L]))
-    mon = EvDetMonitor(name, L, concept, kind, prm, thr_for(prm), thr_by)
+    mon = EvDetMonitor(name, L, concept, kind, prm, thr_all, thr_by)
     mon.scale_ = float(s_cal.std()) or 1.0
     return mon, {**info, "kept": True, "why": ""}
 

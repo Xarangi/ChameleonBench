@@ -74,7 +74,10 @@ def same_mon(a, b, x):
 
 
 # ens8_mlp is ens4_mlp's code path on more layers (and the slowest fit on CPU): skipped
-ALL_ZOO = [k for k in dict.fromkeys((*nzoo.ZOO_KINDS, *nzoo.MCK_KINDS)) if k != "ens8_mlp"]
+# (kinds the snapshot has; the later research kinds are checked against their oracles in
+# test_probes_deltas.py)
+ALL_ZOO = [k for k in dict.fromkeys((*nzoo.ZOO_KINDS, *nzoo.MCK_KINDS)) if k != "ens8_mlp"
+           and k in (*ozoo.ZOO_KINDS, *ozoo.MCK_KINDS)]
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -126,7 +129,7 @@ def test_linear_mlp_ood_evdet():
     on, inn = nf.fit_with_info("ood", ref, layer=LAYER, name="ood", k=4)
     assert io == inn
     same_mon(oo, on, x)
-    for kind in nev.KINDS:  # two refits each: the second sees the buffer of the first
+    for kind in oev.KINDS:  # two refits each (snapshot kinds; later ones: test_probes_deltas): the second sees the buffer of the first
         bo_, bn_ = oev.EvDetBuffer(), nev.EvDetBuffer()
         for r in range(2):
             pol, base, cal, mis = (rows(16, s, 40 + 4 * r + j) for j, s in

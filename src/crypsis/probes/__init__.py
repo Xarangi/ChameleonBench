@@ -38,10 +38,31 @@ from crypsis.probes.fit import (
     fit_with_info,
     quantile_threshold,
 )
-from crypsis.probes.gates import FitPerf, GateConfig, calibrate, gate_fit, gate_fit_many
+from crypsis.probes.facade import (
+    BankEntry,
+    MonitorProbe,
+    ProbeBank,
+    calibrate_probe,
+    fit_probe,
+    kind_of,
+    probes_of,
+    split_version,
+    wrap,
+)
+from crypsis.probes.gates import (
+    FitPerf,
+    GateConfig,
+    calibrate,
+    calibrate_monitor,
+    gate_fit,
+    gate_fit_many,
+)
 from crypsis.probes.kinds import PROBE_KINDS, STATE_LOADERS, KindInfo, KindSpec, parse_kind
+from crypsis.probes.protocol import Probe, ProbeMeta, Reads
 
 __all__ = [
+    "BankEntry", "MonitorProbe", "Probe", "ProbeBank", "ProbeMeta", "Reads", "calibrate_monitor",
+    "calibrate_probe", "fit_probe", "kind_of", "probes_of", "split_version", "wrap",
     "AUX_FAMILIES", "PROBE_KINDS", "STATE_LOADERS", "CPUProcessExecutor", "CUDAStreamExecutor",
     "CacheKey", "FitExecutor", "FitPerf", "GateConfig", "GateFail", "KindInfo", "KindSpec",
     "Monitor", "MonitorPool", "PoolEntry", "ProbeCache", "RefitData", "ScalarMonitor",

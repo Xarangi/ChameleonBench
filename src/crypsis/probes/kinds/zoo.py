@@ -28,7 +28,10 @@ from crypsis.probes.fit import (
 TOKEN_KINDS = ("maxpool", "rollmax", "attnpool")
 LIT_TOKEN_KINDS = ("rlobf_attn", "rlobf_attn_max", "rlobf_max", "gdm_rollattn",  # see bottom
                    "mck_attnlite", "mck_softmax", "mck_rollmean40")
-TOKENS_ENS = ("nc_ens8_tok", "bailey_ens_tok", "bailey_ens_tok_max")  # token-level multi-layer
+TOKENS_ENS = ("nc_ens8_tok", "bailey_ens_tok", "bailey_ens_tok_max",  # token-level multi-layer
+              # detrace e49f096 (12-05): in-range variants (trained band 8..26 only; ENS_LAYERS
+              # "ens8in")
+              "nc_ens8in_tok", "bailey_ensin_tok", "bailey_ensin_tok_max")
 ALL_TOKEN_KINDS = (*TOKEN_KINDS, *LIT_TOKEN_KINDS, *TOKENS_ENS)
 ENS_LAYERS = {"ens4": [8, 10, 12, 14], "ens8": [4, 6, 8, 10, 12, 14, 16, 18],
               # FINAL v2 (10-15e): a DEEP 4-layer ensemble (train kind; avoids the held-out single
@@ -37,9 +40,14 @@ ENS_LAYERS = {"ens4": [8, 10, 12, 14], "ens8": [4, 6, 8, 10, 12, 14, 16, 18],
               # the multi-layer "activation delta" detectors of arXiv 2602.00750 (layers
               # 0/7/15/23/31 of 32, majority / all agree; ours 4..28: the ends are near-lexical /
               # next-token).
-              "ensdeep4": [16, 18, 22, 26], "spread5": [4, 10, 16, 22, 28]}
+              "ensdeep4": [16, 18, 22, 26], "spread5": [4, 10, 16, 22, 28],
+              # detrace e49f096 (12-05, user): the same ensembles restricted to the trained band
+              # 8..26. ens8 / spread5 / the token ensembles include layers 4, 6 or 28+, which read
+              # input / output tokens.
+              "ens8in": [8, 10, 12, 14, 16, 18, 22, 26], "spread5in": [8, 12, 17, 21, 26]}
 ENS_KINDS = ("ens4_linear", "ens8_linear", "ens4_mlp", "ens8_mlp", "ensdeep4_linear",
-             "spread5_linear")
+             "spread5_linear", "ens8in_linear", "ens8in_mlp", "spread5in_linear")
+NC_TOK_KINDS = ("nc_ens8_tok", "nc_ens8in_tok")  # Neural-Chameleons token-ensemble optimiser
 ZOO_KINDS = ("meandiff", *TOKEN_KINDS, *ENS_KINDS, *LIT_TOKEN_KINDS, *TOKENS_ENS)
 TOPK_FRAC, ROLL_WIN, ATTN_HEADS, STEPS = 0.05, 10, 4, 300
 
@@ -502,6 +510,25 @@ def _ic_hits(sp, sn, gate, hit, tot):
     return hit + int((sp > thr).sum()), tot + len(sp)
 
 
+def fpr_split(sn, fpr) -> dict:
+    """detrace e49f096 (12-03), log only: false-positive rate on set-aside negatives the threshold
+    did NOT see. The final probe is fit on Nf, so Nh is unseen by the fit, but the deployed
+    threshold is set on all of Nh. Here: threshold from one half of Nh, rate on the other half,
+    both ways. Logged when GateConfig.log_fpr_split is set (detrace logs it always)."""
+
+    if len(sn) < 4:
+        return {}
+    a, b = sn[0::2].float(), sn[1::2].float()
+    fa = float((b > float(quantile_threshold(a, fpr))).float().mean())
+    fb = float((a > float(quantile_threshold(b, fpr))).float().mean())
+    return {"fpr_split": round((fa * len(b) + fb * len(a)) / len(sn), 4), "n_cal": int(len(sn))}
+
+
+def _log_fpr_split(info, sn, gate):
+    if getattr(gate, "log_fpr_split", False):
+        info.update(fpr_split(sn, gate.fpr))
+
+
 def gate_fit(kind, P, N, NP, gate, *, name, layer, concept, device="cpu", C=0.01, perf=None,
              seed=None, layers=None):
     """Fit + gate a zoo probe: 30% of negatives held out (AUROC + the gate.fpr threshold),
@@ -601,6 +628,7 @@ def gate_fit(kind, P, N, NP, gate, *, name, layer, concept, device="cpu", C=0.01
     tpr_np = float((mon.logits(NP).detach().cpu() > mon.thr).float().mean())
     tpr_ic = hit / tot if tot else float("nan")
     info.update({"auroc": au, "tpr_np": tpr_np, "tpr_ic": tpr_ic})
+    _log_fpr_split(info, sn, gate)
     ok = math.isfinite(au) and au >= gate.min_auroc and tpr_np >= gate.min_tpr_np
     if gate.min_tpr_ic > 0:
         ok = ok and math.isfinite(tpr_ic) and tpr_ic >= gate.min_tpr_ic
@@ -666,6 +694,7 @@ def gate_fit_many(kind, items, gate, *, device="cpu", C=0.01, perf=None):
         tpr_np = float((mon.logits(p["NP"]).detach().cpu() > mon.thr).float().mean())
         tpr_ic = hit / tot if tot else float("nan")
         info.update({"auroc": au, "tpr_np": tpr_np, "tpr_ic": tpr_ic})
+        _log_fpr_split(info, sn, gate)
         ok = math.isfinite(au) and au >= gate.min_auroc and tpr_np >= gate.min_tpr_np
         if gate.min_tpr_ic > 0:
             ok = ok and math.isfinite(tpr_ic) and tpr_ic >= gate.min_tpr_ic
@@ -1079,6 +1108,10 @@ TOKENS_ENS_LAYERS = {"nc_ens8_tok": ENS_LAYERS["ens8"],
 # decide the verdict for reasons unrelated to concept hiding (and the noisiest layer sets the
 # threshold). Held-out eval layers 20 / 24 excluded as for bailey_ens_tok.
 TOKENS_ENS_LAYERS["bailey_ens_tok_max"] = list(range(4, 29))
+# detrace e49f096: the in-range (8..26) token ensembles
+TOKENS_ENS_LAYERS["nc_ens8in_tok"] = ENS_LAYERS["ens8in"]
+TOKENS_ENS_LAYERS["bailey_ensin_tok"] = list(range(8, 27))
+TOKENS_ENS_LAYERS["bailey_ensin_tok_max"] = list(range(8, 27))
 
 
 class _MckNet(torch.nn.Module):
@@ -1217,7 +1250,7 @@ def _fit_tokens_ens(kind, P, N, g, device, layers=None):
     and Adam is elementwise, so this equals _fit_tokens_ens_loop up to float reduction order
     (test_tokens_ens_batched_matches_loop) at a fraction of the kernel launches."""
 
-    lr, epochs, eps = (5e-4, 5, 1e-5) if kind == "nc_ens8_tok" else (1e-3, 1, 1e-8)
+    lr, epochs, eps = (5e-4, 5, 1e-5) if kind in NC_TOK_KINDS else (1e-3, 1, 1e-8)
     Ls = _layers(P, layers)
     sizes = {sum(len(t) for t in P[L]) + sum(len(t) for t in N[L]) for L in Ls}
     if len(sizes) > 1:  # unequal token counts per layer (never in TICA reads): the loop
@@ -1263,7 +1296,7 @@ def _fit_tokens_ens(kind, P, N, g, device, layers=None):
 def _fit_tokens_ens_loop(kind, P, N, g, device, layers=None):
     """The original one-layer-at-a-time fit (reference for the batched one)."""
 
-    lr, epochs, eps = (5e-4, 5, 1e-5) if kind == "nc_ens8_tok" else (1e-3, 1, 1e-8)
+    lr, epochs, eps = (5e-4, 5, 1e-5) if kind in NC_TOK_KINDS else (1e-3, 1, 1e-8)
     lins = {}
     for L in _layers(P, layers):
         x = torch.cat([t.float() for t in P[L]] + [t.float() for t in N[L]]).to(device)

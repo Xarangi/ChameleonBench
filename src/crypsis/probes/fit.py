@@ -379,8 +379,9 @@ def fit_job(job: dict):
     """The fit stage of a refit on a reads job (snapshot trainers.supervised._refit_fit).
 
     `job` is what the trainer's reads stage produces (+ "name", "excl"): kind, L, Ls, L0, picks,
-    r / rl / ft / npr / npl / nt (or r_pol / r_base / r_cal / r_mis / evdet_buf for detectors),
-    acfg (any object with the refit_* fields), device, full_kind, sec_read. Reads no trainer state,
+    r / rl / ft / npr / npl / nt (or r_pol / r_base / r_cal / r_mis / evdet_buf, optional
+    kind_version, for detectors), acfg (any object with the refit_* fields; detectors also read
+    evdet_cal_fallback / detector_min_tpr_ic if present), device, full_kind, sec_read. Reads no trainer state,
     so executors may run it on a worker. Returns (probe or None, info)."""
 
     from crypsis.probes import gates
@@ -394,7 +395,9 @@ def fit_job(job: dict):
         C = getattr(acfg, "refit_C", 0.1) or 0.1
         mon, info = K_ev.fit_evdet(job["evdet_buf"], job["L"], job["concept"], job["r_pol"],
                                    job["r_base"], job["r_cal"], gate, C=C, name=job["name"],
-                                   kind=job["kind"], mis_rows=job["r_mis"])
+                                   kind=job["kind"], mis_rows=job["r_mis"],
+                                   version=job.get("kind_version", 1),
+                                   cal_fallback=getattr(acfg, "evdet_cal_fallback", None))
         return mon, {**info, "kind": job["full_kind"], "sec_read": job["sec_read"]}
     kind, L, Ls, L0, picks = job["kind"], job["L"], job["Ls"], job["L0"], job["picks"]
     rl, ft, npl, nt = job["rl"], job["ft"], job["npl"], job["nt"]

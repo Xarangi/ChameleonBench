@@ -24,6 +24,8 @@ class KindInfo:
     module: str  # crypsis.probes.kinds.<module>
     multi_layer: bool = False
     tokens: bool = False  # needs per-token states, not pooled rows
+    role: str = "concept"  # "concept" (finds the property) or "detector" (finds hiding / anomaly)
+    versions: tuple[int, ...] = (1,)  # behaviour versions (1 = default; see evdet.KIND_VERSIONS)
 
 
 @dataclass(frozen=True)
@@ -36,8 +38,9 @@ class KindSpec:
 
 PROBE_KINDS: Registry[KindInfo] = Registry("probe kind")
 
-for _k in ("linear", "mlp", "ood"):
+for _k in ("linear", "mlp"):
     PROBE_KINDS.register(_k, KindInfo(_k, _k))
+PROBE_KINDS.register("ood", KindInfo("ood", "ood", role="detector"))
 PROBE_KINDS.register("multilayer", KindInfo("multilayer", "linear", multi_layer=True))
 for _k in zoo.ZOO_KINDS:
     PROBE_KINDS.register(_k, KindInfo(
@@ -47,7 +50,8 @@ for _k in zoo.MCK_KINDS:
     if _k not in PROBE_KINDS:
         PROBE_KINDS.register(_k, KindInfo(_k, "zoo", tokens=True))
 for _k in evdet.KINDS:
-    PROBE_KINDS.register(_k, KindInfo(_k, "evdet"))
+    PROBE_KINDS.register(_k, KindInfo(_k, "evdet", role="detector",
+                                      versions=evdet.KIND_VERSIONS[_k]))
 
 
 def parse_kind(kind: str) -> KindSpec:
