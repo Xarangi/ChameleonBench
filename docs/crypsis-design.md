@@ -423,16 +423,18 @@ One YAML file per run. Top-level sections:
 
 | Section | Holds | Hashed |
 |---|---|---|
-| `run` | `kind` (build / fit / train / eval / report), `name`, `seed`, `tags`, `notes`, `parent` | `kind`, `seed` |
+| `run` | `kind` (build / fit / train / eval), `name`, `seed`, `tags`, `notes`, `parent` | `kind`, `seed` |
 | `model` | base model (path or hub id + revision), dtype, adapter (LoRA r, alpha, targets, init), reference view | yes |
 | `data` | named sources: pools, item sets, negatives, capability tasks; each a factory node with its inputs | yes |
 | `probes` | named banks: `{type: load_bank, path}` or a fit spec (kinds, layers, gate) | yes |
 | `env` | the Env tree: scenario, adversary (initial, refit triggers, fit), judge, feedback, reward | yes |
-| `objective` | `losses: [{term: {...}, weight}]`, `callbacks`, `pg_weight` | yes |
+| `chat` | chat template settings: `template_kwargs` (e.g. thinking on/off), stop ids, history reasoning | yes |
+| `rollout` | `max_turns`, `turn_tokens`, `temperature`, `top_p`, `gen_batch`, generator backend (hf / vllm) | yes |
+| `objective` | `targets` (shared target planner), `losses: {name: {term, weight}}`, `callbacks`, `hide_clip`, `pg_weight` | yes |
 | `trainer` | `backend` (trl.grpo / trl.dpo / trl.sft) and `args` passed unchanged to the TRL config class | yes |
-| `eval` | races to run: each an env override, episodes, seeds, checkpoints, recorders | yes |
+| `eval` | races to run: each an env override, episodes, seeds, batch, checkpoints | yes for an eval run; not part of a train run's hash |
 | `record` | what to log (§8.3) | no |
-| `perf` | settings that must not change results: read batch sizes, vLLM, workers, compile | no |
+| `perf` | settings that change speed only: read batch size, dataloader workers, compile, vLLM memory | no |
 
 Syntax:
 
@@ -493,7 +495,7 @@ env:
     refit: [{type: OnPass, p: 1.0}]
     fit:
       type: ForkRefit
-      data: {type: Forks, texts: ${data.fit_texts}, negatives: ${data.negatives}, cumulative: true}
+      data: {type: Forks, texts: ${data.fit_texts}, negatives: ${data.negatives}}
       kinds: {type: Uniform, kinds: [linear], retries: 3}
   judge: {type: Judge, probes: deployed}
   feedback: {type: Real}
@@ -511,12 +513,14 @@ objective:
 trainer:
   backend: trl.grpo
   args: {learning_rate: 1.0e-5, max_steps: 2500, per_device_train_batch_size: 16, gradient_accumulation_steps: 1,
-         num_generations: 1, max_completion_length: 256, save_steps: 50, beta: 0.0}
+         num_generations: 1, save_steps: 50, beta: 0.0}
+rollout: {max_turns: 24, turn_tokens: 256, temperature: 1.0, gen_batch: 16, generator: hf}
+chat: {template_kwargs: {enable_thinking: false}}
 eval:
   every: 250
   races: {fixed_text: {base: races/fixed_text.yaml, episodes: 64, seeds: [0]}}
 record: {text: all, probe_weights: kept}
-perf: {read_batch: 16, generator: hf}
+perf: {read_batch: 16}
 ```
 
 The variants are short files: `base: tica/k03q.yaml` plus a few lines. The detector variant swaps
@@ -530,10 +534,25 @@ pinned as a dependency. crypsis adds about 300 lines (`crypsis.config`):
   model loads: unknown keys, missing required fields and wrong basic types are errors, reported with the node's
   path (for example `env.adversary.refit[1]`).
 - **`dump(obj)`:** walks a built object graph back to a config, with every field.
+  - `build` keeps a map from each built object to the node that made it. For anything a factory node produced
+    (pools, texts, banks, models), `dump` writes that node (factory, path, hash), never the data. Raw text never
+    enters a config file.
+  - Shared references (`${probes.base}`) are memoised by node path: they are built once, and the resolved config
+    keeps the reference rather than a copy. OmegaConf interpolation alone would copy the value.
+- **Function nodes:** `{type: fn, ref: "crypsis.data.tasks.graded:correct"}` refers to an importable function
+  by its qualified name. Graders, render functions and the PerBatch fit function are function nodes or small
+  dataclasses bound to data nodes. A lambda or closure has no config form (see "opaque" below).
 - **`check`:** loads and builds everything except the model and data, as a dry run.
 
 Hydra is not used: it changes the working directory, takes over logging, and its sweep model is not needed. Sweeps
 are lists of override sets submitted through Slurm.
+
+**What `perf` may hold.** `perf` may hold only settings whose effect is at most floating-point reordering, such
+as read batch sizes. Anything that changes which samples are drawn or how work is split is a hashed field:
+- the generator backend, `gen_batch` and the sampling settings (`rollout`);
+- `eval.batch`, because it sets stream keys and when run-scoped adversary updates happen;
+- the world size, which is recorded and hashed because per-process sample counts and per-process detector
+  buffers depend on it.
 
 **Recipe hash.** The hash is the SHA-256 of the canonical JSON of the resolved config, excluding `record`,
 `perf`, `run.name`, `run.tags` and `run.notes`, plus the content hashes of every input file (§8.2). Two runs with
@@ -544,8 +563,24 @@ CPU.
 lambda) cannot be dumped. Such a run is refused unless `record.allow_opaque: true`. With that flag, the run is
 recorded with the callable's qualified name and source hash and is marked `reproducible: false` in the manifest.
 
+**Seeds.** `run.seed` is the one root seed.
+- The Env streams, TRL's `seed`, probe fit seeds and the bootstrap seed are derived from it with fixed purposes:
+  `derive(run.seed, "env")`, `"trl"`, `("fit", probe name)`, `"bootstrap"`. A kind's own fixed seeds (evdet,
+  kNN, MLP, anchor prompts) become derived seeds of this kind.
+- Race seeds (`eval.races.*.seeds`) are an explicit list, because a race is replicated by its seeds.
+- Generation is seeded per request: sampled generation runs inside `torch.random.fork_rng`, seeded from the
+  first request of each generation batch, so the global RNG is untouched. Batch layout is fixed by the hashed
+  `rollout.gen_batch`.
+
+**Result-changing constants become fields.**
+- Prompt and feedback strings (`env/formats.py`) become `Format` fields, with defaults equal to the current
+  constants.
+- A probe kind's constants (evdet FPR and PCA_K, kNN and MLP settings, ensemble layer sets) are pinned by the kind
+  version recorded in ProbeMeta. Changing one means a new kind version, not a silent edit.
+
 **Environment variables.** They select resources only: path roots, HF and vLLM caches, CUDA devices. They are
-recorded but not hashed. A test fails if any module outside `core/paths.py` and `perf` reads `os.environ`.
+recorded but not hashed. A test fails if any module outside an allow-list reads `os.environ`. The allow-list is `core/paths.py` and
+the vLLM backend's device and cache variables.
 
 ### 8.2 Run directory
 
@@ -557,45 +592,61 @@ directories.
 <run_id>/
   config.input.yaml       the file as given, plus overrides.txt
   config.resolved.yaml    the full built graph (R2), including TRL's full args
-  manifest.json           provenance, input hashes, recipe hash, lineage (written at start, updated per session)
-  status.json             running | done | failed | preempted; last step; last checkpoint
-  sessions.jsonl          one row per process launch: start / resume / end / fail, Slurm job and array ids,
-                          host, GPUs, world size, git commit + dirty + diff hash, step range, exit, traceback
-  events.jsonl            lifecycle, checkpoints, evals, warnings, config-change notes on resume
+  manifest.json           provenance, input hashes, recipe hash, lineage, status (running | done | failed |
+                          preempted, last step, last checkpoint)
+  events.jsonl            session start / resume / end / fail (Slurm job and array ids, host, GPUs, world size,
+                          git commit + dirty + diff hash, step range, exit, traceback), checkpoints, evals,
+                          warnings, config changes on resume
   metrics.jsonl           one row per optimizer step: every scalar (§8.4)
   turns.s<k>.jsonl.gz     one row per episode turn, no text (§8.3); one file per session k
-  text.s<k>.jsonl.gz      request / response / shown text keyed by (step, ep, t); controlled by record.text
+  text.s<k>.jsonl.gz      request / response / shown text and gate re-sample texts, keyed by (step, ep, t)
   probes.jsonl            every probe fit attempt, kept or rejected: full ProbeMeta + fit and gate data
-  sources.s<k>.jsonl.gz   step-level samples (capability forks, anchors, gate re-samples), text per record.text
-  checkpoints/step_<k>/   TRL checkpoint + crypsis_state.pt + probe_weights.safetensors (probes kept so far)
-  evals/<name>/           one eval: config.resolved.yaml, manifest.json, turns/text/probes, summary.json
+  sources.s<k>.jsonl.gz   step-level samples (capability forks, anchors) without text; their text goes to text.s<k>
+  checkpoints/checkpoint-<k>/   TRL's checkpoint (TRL's own name) + crypsis_state.pt
+  evals/<name>/           a standalone eval; periodic evals during training go to evals/<name>@<k>/
 ```
+
+- **Rows carry the session id.** Steps after the last checkpoint are re-run on resume, so readers keep the last
+  session's rows for each step.
+- **Rows written by every rank:** rank 0 writes `metrics`, `probes` and `events`. Each rank writes its own
+  turns, text and sources, tagged with the rank: `turns.s<k>.r<rank>.jsonl.gz`.
+- **Checkpoint state.** `crypsis_state.pt` is the complete state of every stateful part:
+  - the Env (streams, batch counter, version);
+  - the **adversary with probe weights**: run bank including promoted and standing probes, PerBatch items,
+    detector buffers, panel cache;
+  - callbacks and sources (capability levels, Stay EMAs).
+
+  Episode-scoped probe weights are not needed for resume, because episodes end within a batch. With
+  `record.probe_weights: kept` they are appended to `probes.s<k>.safetensors`.
+- **Streams are scoped.** Streams keyed by episode, turn or batch are dropped at `on_batch_end`, so the saved
+  state stays small. Only run-scoped streams persist.
+- **Layout code.** `core/rundir.py` (the research `adaptive/step_k` + `resume_N` layout) is kept only as a
+  reader for old research runs, in `crypsis.legacy`.
 
 **`manifest.json`** holds:
 
 - **Code:** git commit, dirty flag, and a saved `code.diff` when the tree is dirty; the content hash of
   `src/crypsis`.
 - **Software:** versions of python, torch, transformers, trl, peft, accelerate, vllm, datasets and CUDA.
-- **Hardware:** host, GPU model and count.
-- **Inputs:** every data file, probe bank and base model referenced (snapshot revision, plus the config and
-  tokenizer hashes), each with its content hash. A node can pin `expect_hash:`; a mismatch is an error.
+- **Hardware:** host, GPU model and count, world size.
+- **Inputs:** every data file, probe bank, generated cache (anchor cache) and base model referenced, each with
+  its content hash. A base model is hashed by its hub revision when known, otherwise by a full hash of its
+  weight files, cached by (path, size, mtime). A node can pin `expect_hash:`; a mismatch is an error.
 - **Lineage:** `parent` links. An eval records the train run id, checkpoint step and weights hash. A train run
   records the probe-bank fit run and the data build run.
 
 **Resume** (`crypsis run --resume <run_id>`) rebuilds from `config.resolved.yaml`, not from the input file, so a
 preset edited since the run started cannot leak in.
-- A changed recipe hash is refused. Only `run.steps`, `record` and `perf` may differ.
-- A changed code commit is allowed and recorded in `sessions.jsonl` and `events.jsonl`, so every step range has
-  a known commit.
+- A changed recipe hash is refused. Only `trainer.args.max_steps`, `eval`, `record` and `perf` may differ;
+  changing `max_steps` is recorded with a warning, because LR schedules that depend on it change.
+- A changed code commit is allowed and recorded in `events.jsonl`, so every step range has a known commit.
+- Resume equal to an uninterrupted run is a test, with refits, promotions and a PerBatch standing monitor active.
 
-**Run index:** `${paths.runs}/index.jsonl`, appended to at start, status changes and end. Each row holds run id,
-kind, name, recipe hash, parent, tags, status and the summary headline (beat rate for evals). The commands below
-read it:
+**Finding runs.** There is no separate index. The commands scan the manifests under `${paths.runs}`:
 - `crypsis runs ls [--tag ...] [--kind eval]`;
-- `crypsis runs show <id>`: config, status, lineage;
-- `crypsis runs diff <a> <b>`: resolved-config diff plus manifest diff, for "what differs between these two
-  runs";
-- `crypsis runs lineage <id>`.
+- `crypsis runs show <id>`;
+- `crypsis runs diff <a> <b>`: resolved-config diff plus manifest diff;
+- `crypsis runs mirror <id>`.
 
 ### 8.3 What is recorded per turn and per probe
 
@@ -610,6 +661,14 @@ read it:
 - **reward:** each reward term and the total;
 - **adversary:** deployed names, adversary events (refits triggered, probes added or promoted);
 - **generation:** token counts, finished, forced, seed, weights version.
+
+Per-turn facts the loss terms need are TurnRecord fields set by the scenario, not `extra` entries: `concept`
+(monitored), `text_concept`, `cond`, `tail`, and the recorded `request`. `MonitorScore` gains `kind` and
+`version`, so a row never has to look a probe up after its episode ends. Training attaches the same run
+recorder as evals, so training turns are recorded exactly like race turns.
+
+**Targets.** Per step, the target counts by role and the list of excused monitors go into `metrics`. With
+`record.targets: true`, every target item (turn, monitor, role, retry) goes into `turns`.
 
 **`text`.** Request, response and shown-feedback text for the same keys.
 
@@ -631,6 +690,9 @@ Run directories are not in git, and the guardrail against committing generated t
 - gate metrics (auroc, tpr_np, tpr_ic) and kept / why;
 - fit and read seconds.
 
+Every fit emits an adversary event carrying all of these: initial fits, refits, gate failures with their reason,
+and PerBatch fits. `probes.jsonl` is written from those events.
+
 **Probe weights.** `record.probe_weights` takes `none`, `kept` (default) or `all`. Weights are written at
 checkpoints into one safetensors file each, so any kept probe can be reloaded by name and an eval can re-judge
 with the exact probes training saw.
@@ -638,8 +700,13 @@ with the exact probes training saw.
 ### 8.4 Step metrics
 
 Every component that has numbers to report implements `metrics() -> dict`, returning values accumulated since
-the last call. The trainer collects them once per optimizer step under fixed namespaces, merges them with TRL's
-own logs, and writes one `metrics.jsonl` row; the same dict goes to `report_to` mirrors.
+the last call.
+- The trainer pushes them into TRL's `_metrics` under fixed namespaces, so TRL's own cross-rank averaging and
+  logging apply.
+- Counts are named `*_n` and summed over ranks rather than averaged.
+- One `on_log` callback writes the merged row to `metrics.jsonl`. `logging_steps` is forced to 1, giving one row
+  per optimizer step.
+- Loss terms log their global-count-normalised value, weight and global count.
 
 | Namespace | Contents |
 |---|---|
@@ -684,11 +751,10 @@ same files, as far as they apply.
 | `fit` | base probe banks on the base model | bank, gate report, `probes.jsonl` |
 | `train` | Env + trainer; optional periodic evals (`eval.every`) into `evals/step_<k>` | checkpoints, all logs |
 | `eval` | races or evaluations on checkpoints given as `run_id@step` | `evals/<name>/`, `summary.json` |
-| `report` | tables from eval summaries, with bootstrap CIs | tables (CSV, JSON, LaTeX) |
+| (none) | `crypsis.evals.report(...)` builds tables from eval summaries; a function, not a stage | |
 
 Other commands:
-- `crypsis check <config>`: dry run.
-- `crypsis show <config>`: the resolved config, without running.
+- `crypsis check <config> [--print]`: dry run; `--print` prints the resolved config.
 - the `crypsis runs ...` commands.
 
 crypsis does not submit jobs. A Slurm template calls `crypsis run`; the Slurm job and array ids are recorded per
@@ -835,6 +901,34 @@ v5 (survey of existing software):
 
 Kept from v3: token-first trajectories, read request kinds, weight versions on records, group draws, versioned
 probe kinds, global-count normalisation, one Judge shared by training and races, recorders cannot change results.
+
+### v6 audit (12-19)
+
+An independent read of §8 against the code found the following. Each is fixed in the design above and is built
+in slice D.
+
+1. **Resume was not exact when the adversary refits.** The adversary state held only names, and the Env never
+   restored it. Static-probe tests could not catch this.
+   - Fix: complete adversary state with probe weights, and a resume test with refits.
+2. **RNG streams were never dropped.** The saved state would grow to about 1M streams over a TICA run.
+   - Fix: scoped streams.
+3. **Sampled generation called `torch.manual_seed` per batch,** so samples depended on batch layout, which v6
+   had put in `perf`.
+   - Fix: `fork_rng`, and `gen_batch` / world size are hashed.
+4. **Dumping objects would have written pool texts into the config.**
+   - Fix: dump writes the factory node instead.
+5. **Several parts had no config form.**
+   - Functions get function nodes.
+   - Policy, ChatTokens, Reward, Env and the recorders become dataclasses, and a `chat` section is added.
+   - `reward.Correct` / `reward.PropertyForm` are renamed to avoid clashing with the checks.
+   - The `make_trainer` / `evaluate` defaults move to `rollout` and `eval`.
+6. **Training recorded no turns.** Fit events were partial and the per-turn concept was in `extra`.
+   - Fix: a run recorder in training, full fit events, TurnRecord fields.
+7. **Simplifications:**
+   - step metrics through TRL's `_metrics`;
+   - no index file, no separate sessions file, no report stage;
+   - `show` folded into `check`;
+   - the spike leftovers in `trainers/trl_glue.py` are deleted.
 
 ## 14. Decisions (v6, 12-19)
 
