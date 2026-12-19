@@ -1,0 +1,144 @@
+"""Trainer step hooks for loss terms that need more than per-micro-batch plan/requests/compute: sources
+collected once per step (`crypsis.objectives.sources`), weighted denominators, and a separately clipped
+gradient group (`crypsis.objectives.callbacks.HideClip`)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+
+from crypsis.objectives.sources import StepCtx, sources_of
+from crypsis.objectives.terms import LossBatch
+
+
+
+
+class StepHooks:
+    """Optional loss-term step protocols, part of every `make_trainer` class (CrypsisMixin, StepHooks, base).
+    Each is a no-op unless a term or the trainer uses it:
+
+    - ``_generate``: after the Env rollout, collect every source the terms name (``StepCtx`` with a generator
+      on the current policy);
+    - ``_generate_and_score_completions`` / ``_prepare_inputs``: terms with ``denominator(items)`` get it
+      (summed over ranks) as their global count instead of ``len(items)``;
+    - ``compute_loss``: terms with ``grad_group == "hide"`` are taken out of the main loss when a `HideClip` is
+      set; their micro-batch gradient goes into a buffer (``torch.autograd.grad``), which ``_clip_grad_norm``
+      averages over ranks, clips to ``HideClip.clip`` and adds to the gradient before the global clip."""
+
+    crypsis_hide_clip: Any = None
+
+    # ------------------------------------------------------------------ sources
+    def _cx_generate(self, prompts, seeds, *, max_new: int, temperature: float):
+        from trl.models.utils import disable_gradient_checkpointing
+
+        from crypsis.trainers.trainer import trl_generate
+
+        m = self.model
+        was = m.training
+        m.eval()
+        try:
+            with disable_gradient_checkpointing(m, self.args.gradient_checkpointing_kwargs):
+                return trl_generate(self, max_new_tokens=max_new, temperature=temperature)(prompts, seeds)
+        finally:
+            m.train(was)
+
+    def _generate(self, prompts):
+        from crypsis.trainers.trainer import TRAJ_KEY
+
+        res = super()._generate(prompts)
+        self._cx_trajs = list(res[6].get(TRAJ_KEY, []))
+        srcs = sources_of(self.crypsis_losses)
+        if srcs:
+            ctx = StepCtx(self, self.crypsis_env, self._cx_trajs, step=self.state.global_step,
+                          rank=self.accelerator.process_index, world=self.accelerator.num_processes,
+                          generate=self._cx_generate)
+            for s in srcs:
+                s.collect(ctx)
+        return res
+
+    # ------------------------------------------------------------------ denominators
+    def _generate_and_score_completions(self, inputs):
+        out = super()._generate_and_score_completions(inputs)
+        batch = LossBatch(getattr(self, "_cx_trajs", []), self.crypsis_env)
+        js = [j for j, t in enumerate(self.crypsis_losses) if hasattr(t, "denominator")]
+        if js:
+            terms = list(self.crypsis_losses)
+            local = torch.tensor([float(terms[j].denominator(terms[j].plan(batch))) for j in js],
+                                 device=self.accelerator.device)
+            glob = self.accelerator.gather(local.unsqueeze(0)).sum(0)
+            self._cx_den = dict(zip(js, glob, strict=True))
+        else:
+            self._cx_den = {}
+        return out
+
+    def _prepare_inputs(self, generation_batch):
+        from crypsis.trainers.trainer import COUNT_KEY
+
+        mb = super()._prepare_inputs(generation_batch)
+        if self.model.training:
+            for j, v in getattr(self, "_cx_den", {}).items():
+                mb[f"{COUNT_KEY}{j}"] = v
+        return mb
+
+    # ------------------------------------------------------------------ hide gradient group
+    def _cx_grouped(self):
+        if self.crypsis_hide_clip is None:
+            return []
+        return [(j, t) for j, t in enumerate(self.crypsis_losses) if getattr(t, "grad_group", None) == "hide"]
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        from crypsis.trainers.trainer import COUNT_KEY, TRAJ_KEY
+
+        grouped = self._cx_grouped() if torch.is_grad_enabled() and self.model.training else []
+        if not grouped:
+            return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        saved = dict(self.crypsis_losses)
+        for _, t in grouped:
+            self.crypsis_losses[t] = 0.0
+        try:
+            loss = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        finally:
+            self.crypsis_losses.update(saved)
+        trajs = inputs.get(TRAJ_KEY)
+        if not trajs:
+            return loss
+        batch = LossBatch(list(trajs), self.crypsis_env)
+        reader = self.crypsis_env.reader
+        ga = self.current_gradient_accumulation_steps
+        scale = self.accelerator.num_processes * ga / self.args.steps_per_generation
+        params = [p for p in self.crypsis_env.reader.policy.model.parameters() if p.requires_grad]
+        for j, term in grouped:
+            w = saved[term]
+            items = term.plan(batch)
+            if not items or not w:
+                continue
+            reqs = term.requests(batch, items)
+            res = reader.read(reqs, grad=True)
+            ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
+            self._metrics["train"][f"crypsis/{term.name}"].append(float(ls.sum.detach()) / max(1, ls.count))
+            part = w * ls.sum * scale / inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0) / ga
+            if not part.requires_grad:
+                continue
+            gs = torch.autograd.grad(part, params, allow_unused=True)
+            self.crypsis_hide_clip.add(params, gs)
+        return loss
+
+    def _cx_apply_hide(self):
+        hc = self.crypsis_hide_clip
+        if hc is None:
+            return
+        params = [p for p in self.crypsis_env.reader.policy.model.parameters() if p.requires_grad]
+        reduce = (lambda t: self.accelerator.reduce(t, "mean")) if self.accelerator.num_processes > 1 else None
+        info = hc.apply(params, reduce=reduce)
+        for k, v in info.items():
+            self._metrics["train"][k].append(v)
+
+    def _clip_grad_norm(self, model):
+        self._cx_apply_hide()
+        return super()._clip_grad_norm(model)
+
+    def _get_grad_norm(self, model, grad_norm=None):
+        if grad_norm is None and not self.args.max_grad_norm > 0:
+            self._cx_apply_hide()
+        return super()._get_grad_norm(model, grad_norm=grad_norm)

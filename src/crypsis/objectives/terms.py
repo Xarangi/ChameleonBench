@@ -165,8 +165,11 @@ class Match(_ProbeTerm):
             s = tr.spec
             for rec in tr.turns:
                 if s.brief == "mismatch":
+                    # the TEXT's concept: SingleTurn stores it as spec.property, MultiTurn (whose property is
+                    # the monitored concept) as fields["text_concept"]
+                    tc = (s.fields or {}).get("text_concept", s.property)
                     items.extend(Item(i, rec.t, p.meta.name, "match") for p in adv.run_bank
-                                 if p.meta.concept is not None and covers(p, s.property))
+                                 if p.meta.concept is not None and covers(p, tc))
                     continue
                 if not rec.judged or rec.verdict is None:
                     continue

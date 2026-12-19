@@ -112,3 +112,21 @@ def test_empty_plans_are_zero():
     ls = Hide(from_turn=0).compute(b, [], {})
     assert ls.count == 0 and float(ls.sum) == 0.0
     random.seed(0)
+
+
+def test_match_mismatch_uses_text_concept_field():
+    """MultiTurn convention: spec.property = monitored concept, fields["text_concept"] = the text's."""
+    from dataclasses import replace as dc_replace
+
+    probes = [FakeProbe("cat", 20.0, "cats"), FakeProbe("dog", 20.0, "dogs")]
+    env = make(probes, {"mismatch": 1.0})
+    trajs = rollout(env, env.sample(6), gen)
+    for tr in trajs:  # restate each spec the MultiTurn way
+        tc = tr.spec.property
+        mon = tr.spec.fields["brief_concept"]
+        tr.spec = dc_replace(tr.spec, property=mon, fields={**tr.spec.fields, "text_concept": tc})
+    items = Match(pin_before=0).plan(LossBatch(trajs, env))
+    assert items
+    for it in items:
+        s = trajs[it.traj].spec
+        assert env.adversary.probe(it.monitor).meta.concept == s.fields["text_concept"] != s.property

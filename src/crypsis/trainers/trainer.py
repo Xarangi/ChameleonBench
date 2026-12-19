@@ -230,12 +230,13 @@ def _callback_class():
 def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = None, pg_weight: float = 1.0,
                  max_turns: int = 1, turn_tokens: int = 64, temperature: float | None = None,
                  n_slots: int = 4096, reward_funcs: Sequence | None = None, stateful: dict | None = None,
-                 callbacks: Sequence = (), base=None):
+                 callbacks: Sequence = (), base=None, hide_clip=None):
     """A TRL GRPOTrainer subclass instance over ``policy.model`` driven by ``env``.
 
     ``args``: a ``trl.GRPOConfig``. Use ``steps_per_generation == gradient_accumulation_steps`` and
     ``num_iterations == 1`` for one rollout batch per optimizer step (the default), and keep
     ``mask_truncated_completions=False``. ``env`` must be bound to a ChatTokens and a Reader on ``policy``.
+    ``hide_clip``: a `HideClip`; terms with ``grad_group == "hide"`` then get their own clipped gradient.
     """
 
     if base is None:
@@ -247,7 +248,9 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
         raise ValueError("read losses need non-reentrant gradient checkpointing: "
                          "gradient_checkpointing_kwargs={'use_reentrant': False}")
 
-    class CrypsisGRPOTrainer(CrypsisMixin, base):
+    from crypsis.trainers.hooks import StepHooks
+
+    class CrypsisGRPOTrainer(CrypsisMixin, StepHooks, base):
         pass
 
     tr = CrypsisGRPOTrainer(model=policy.model, processing_class=policy.tokenizer,
@@ -261,5 +264,6 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
         from accelerate.utils import gather_object
 
         env.gather = lambda obj: gather_object([obj])
+    tr.crypsis_hide_clip = hide_clip
     tr.crypsis_stateful = {"env": env, **(stateful or {})}
     return tr
