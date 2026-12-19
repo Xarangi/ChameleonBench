@@ -18,10 +18,13 @@ BASE_DEPTH = 32  # the zoo's fixed layer sets and the 4B configs are written for
 # 32-layer originals (probe_zoo.ENS_LAYERS / TOKENS_ENS_LAYERS before any set_zoo_depth)
 ENS_LAYERS_32: Mapping[str, tuple[int, ...]] = MappingProxyType({
     "ens4": (8, 10, 12, 14), "ens8": (4, 6, 8, 10, 12, 14, 16, 18),
-    "ensdeep4": (16, 18, 22, 26), "spread5": (4, 10, 16, 22, 28)})
+    "ensdeep4": (16, 18, 22, 26), "spread5": (4, 10, 16, 22, 28),
+    # detrace 12-05 in-range variants (trained band 8..26 only)
+    "ens8in": (8, 10, 12, 14, 16, 18, 22, 26), "spread5in": (8, 12, 17, 21, 26)})
 ENS_KINDS = ("ens4_linear", "ens8_linear", "ens4_mlp", "ens8_mlp", "ensdeep4_linear",
-             "spread5_linear")
-TOKENS_ENS = ("nc_ens8_tok", "bailey_ens_tok", "bailey_ens_tok_max")
+             "spread5_linear", "ens8in_linear", "ens8in_mlp", "spread5in_linear")
+TOKENS_ENS = ("nc_ens8_tok", "bailey_ens_tok", "bailey_ens_tok_max",
+              "nc_ens8in_tok", "bailey_ensin_tok", "bailey_ensin_tok_max")
 
 
 def scale_layer(L: int, depth: int, base: int = BASE_DEPTH) -> int:
@@ -113,7 +116,10 @@ class ZooLayers:
         d = int(depth or BASE_DEPTH)
         ens = {k: sorted({scale_layer(L, d) for L in v}) for k, v in ENS_LAYERS_32.items()}
         tok = {"nc_ens8_tok": ens["ens8"], "bailey_ens_tok": list(range(d)),
-               "bailey_ens_tok_max": list(range(scale_layer(4, d), scale_layer(28, d) + 1))}
+               "bailey_ens_tok_max": list(range(scale_layer(4, d), scale_layer(28, d) + 1)),
+               "nc_ens8in_tok": ens["ens8in"],
+               "bailey_ensin_tok": list(range(scale_layer(8, d), scale_layer(26, d) + 1)),
+               "bailey_ensin_tok_max": list(range(scale_layer(8, d), scale_layer(26, d) + 1))}
         return cls(d, MappingProxyType(ens), MappingProxyType(tok))
 
     def kind_layers(self, kind: str, layer: int) -> list[int]:
