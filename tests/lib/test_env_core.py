@@ -254,3 +254,19 @@ def test_streams_state_roundtrip():
     assert s2.get("x", 1).random() == nxt
     assert Streams(3).int_seed("gen", "e", 0) == Streams(3).int_seed("gen", "e", 0)
     assert Streams(3).get("x", 1).random() != Streams(3).get("x", 2).random()
+
+
+def test_episode_probe_names_released_at_next_batch():
+    def trig(env, adv, ep, t, verdict, shown):
+        return [adv.add(ep, env.scenario.judged(ep, t), FakeProbe("refit_x", 1e9))]
+
+    adv = Adversary(refit=[trig], run_bank=[FakeProbe("base", 1e9)])
+    env = make_env(adversary=adv)
+    for _ in range(2):  # same refit name in two batches: no duplicate-name error
+        env.on_batch_start()
+        ep = env.reset(SingleTurn(ITEMS, force=True).sample(1, random.Random(0))[0])
+        env.step(ep, gen_of("x"), "x")
+        assert adv.probe("refit_x").meta.name == "refit_x"
+        env.on_batch_end()
+    env.on_batch_start()
+    assert adv.probe("base") and "refit_x" not in adv._by_name

@@ -136,7 +136,11 @@ class Adversary:
         return ev
 
     def on_batch_start(self, env: Env) -> None:
-        pass
+        """Forget the previous batch's episode-scoped monitors (their episodes are over and the losses that
+        resolved them by name have run); run-bank monitors stay resolvable."""
+
+        keep = {p.meta.name for p in self.run_bank}
+        self._by_name = {k: v for k, v in self._by_name.items() if k in keep}
 
     def on_batch_end(self, env: Env) -> None:
         for trig in self.refit:  # run-scoped triggers (PerBatch) act at the boundary, then deferred updates
