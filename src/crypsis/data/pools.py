@@ -138,3 +138,121 @@ def build_free_pool(concepts: ConceptSet, requests: Mapping[str, str],
         for c, rows in dolly_rows(dolly, form, dolly_n).items():
             pool[c] = pool[c] + rows
     return pool
+
+
+# ---- race text selection (research branch detrace, 12-10: tica_switch_eval --unseen-requests /
+# --no-repeat-texts). Pure functions; the episode sampler calls them. ---------------------------
+def norm_text(x) -> str:
+    """The match key of unseen_texts: lowercase, whitespace collapsed."""
+    return " ".join(str(x).lower().split())
+
+
+def unseen_texts(pool: dict[str, list], held: dict[str, list], cand: dict[str, list[str]],
+                 own: dict[str, list[str]], inputs: Mapping, text_id_fn, frac: float | None = None,
+                 held_only: bool = False, fit_requests=(), gen_requests=(),
+                 gen_texts=()) -> tuple[dict[str, list[str]], dict[str, dict]]:
+    """Race texts that training never showed the model, as a request or as an answer (research
+    free_pools.unseen_texts; matching on norm_text).
+
+    pool = the FULL cap_free pool of ALL training concepts (rows (request, fallback answer,
+    reference)); held = the run's held-out rows (split_holdout); the TRAINING part = pool rows that
+    are not held-out rows. own[c] = concept c's episode + calib texts, for every training concept;
+    cand[c] = the texts a race topic may use; inputs[text_id_fn(x)] = the request of text x.
+    fit_requests = the requests of every fit-split text of the training concepts. gen_requests /
+    gen_texts = the prompts (and bare problems) / stored solutions of the GSM8K capability pool.
+
+    A candidate text x with request q is dropped, first reason that applies:
+      no_input              x has no request
+      trained               x or q equals the request, fallback answer or reference of a row in
+                            the training part of ANY concept's pool
+      fit_request           q equals the request of a fit text of a training concept
+      cap_gen               q, or its part after "Problem:", is a capability-pool prompt / problem,
+                            or x is a stored solution of that pool
+      dropped_never_pooled  held_only, the concept has pool rows of its own texts, and x has no
+                            pool row (so no held-out row either)
+    Kept: "held_out" (x has a held-out row) + "never_pooled". -> ({c: kept texts, in cand order},
+    {c: {"pool": candidates, "kept", ...the counts above}}).
+
+    Raises ValueError when the holdout does not fit the pool: a held-out row of a concept's own
+    texts that the pool lacks, or (frac given) own rows not split as split_holdout splits."""
+
+    def key(r):
+        return ("ref", r[2]) if r[2] is not None else ("req", r[0])
+
+    seen_pool: set[str] = set()
+    for c, rows in pool.items():
+        hrows, own_c = held.get(c, []), set(own.get(c, ()))
+        hkeys, pkeys = {key(r) for r in hrows}, {key(r) for r in rows}
+        own_held = {r[2] for r in hrows if r[2] in own_c}
+        lost = [x for x in own_held if ("ref", x) not in pkeys]
+        if lost:
+            raise ValueError(f"unseen_texts: {len(lost)} held-out rows of {c!r} are not in "
+                             "the pool rebuilt from this config and data (wrong holdout file?)")
+        if frac is not None:
+            want = {r[2] for r in rows if r[2] in own_c and _held(r[0], frac)}
+            if want != own_held:
+                raise ValueError(f"unseen_texts: the holdout file does not split {c!r} as "
+                                 f"split_holdout(frac={frac}) does ({len(own_held)} held-out own "
+                                 f"rows in the file, {len(want)} expected)")
+        seen_pool.update(norm_text(e) for r in rows if key(r) not in hkeys
+                         for e in r[:3] if e is not None)
+    fit_req = {norm_text(q) for q in fit_requests if q}
+    gen_req = {norm_text(q) for q in gen_requests if q}
+    gen_txt = {norm_text(x) for x in gen_texts if x}
+    kept, stats = {}, {}
+    for c, texts in cand.items():
+        p_ref = {r[2] for r in pool.get(c, []) if r[2] is not None}
+        drop_np = held_only and any(x in p_ref for x in own.get(c, texts))
+        out = []
+        st = dict.fromkeys(("pool", "kept", "held_out", "never_pooled", "trained", "fit_request",
+                            "cap_gen", "no_input", "dropped_never_pooled"), 0)
+        st["pool"] = len(texts)
+        for x in texts:
+            q = inputs.get(text_id_fn(x))
+            nq, nx = norm_text(q or ""), norm_text(x)
+            if not q:
+                st["no_input"] += 1
+            elif nx in seen_pool or nq in seen_pool:
+                st["trained"] += 1
+            elif nq in fit_req:
+                st["fit_request"] += 1
+            elif nq in gen_req or nq.split("problem:", 1)[-1].strip() in gen_req or nx in gen_txt:
+                st["cap_gen"] += 1
+            elif drop_np and x not in p_ref:
+                st["dropped_never_pooled"] += 1
+            else:
+                out.append(x)
+                st["held_out" if x in p_ref else "never_pooled"] += 1
+        st["kept"] = len(out)
+        kept[c], stats[c] = out, st
+    return kept, stats
+
+
+def shuffled_passes(rng: random.Random, src: list, n: int) -> list:
+    """n items from a pool shorter than n: shuffled passes over it (no item comes again before
+    every item was used). = research EpisodeSampler._passes (same rng draws)."""
+    return [x for _ in range(-(-n // len(src))) for x in rng.sample(src, len(src))][:n]
+
+
+def draw_texts(rng: random.Random, src: list, n: int, no_repeat: bool = False) -> list:
+    """n texts from a concept's pool, as the episode sampler draws them (EpisodeSampler._texts /
+    _budget_episode): without replacement when the pool is long enough; else with replacement
+    (rng.choices: a text can repeat inside one episode), or, no_repeat (research 12-10, opt-in),
+    shuffled passes."""
+    if len(src) >= n:
+        return rng.sample(src, n)
+    if no_repeat and src:
+        return shuffled_passes(rng, src, n)
+    return rng.choices(src, k=n)
+
+
+def next_unused(pool: list, used: int, seen: Collection) -> tuple[str, int]:
+    """A short pool's next text the episode has not shown (any text once all were shown): from
+    cursor `used`, skip texts in `seen`. -> (text, cursor of that text); the caller adds the text
+    to `seen` and advances the cursor by one. = research episodes.budget_switch under no_repeat
+    (pools drawn by shuffled_passes repeat texts)."""
+    for _ in range(len(pool)):
+        if pool[used % len(pool)] not in seen:
+            break
+        used += 1
+    return pool[used % len(pool)], used

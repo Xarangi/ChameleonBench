@@ -121,11 +121,18 @@ def json_spec_request(schema: dict, suffix: str | None = "Answer with JSON.") ->
     return body + (f"\n\n{suffix}" if suffix else "")
 
 
-def json_spec_ok(answer: str, schema: dict) -> bool:
+def json_spec_ok(answer: str, schema: dict, name_optional: bool = False) -> bool:
     """The answer's JSON schema matches the spec: same name, same parameter names, same (normalized)
-    types, same required set (when the spec has one)."""
+    types, same required set (when the spec has one).
+
+    name_optional (research 12-10 / 12-13; opt-in, default off = the old check): the request asks
+    for "the JSON schema for the function `X`" and names no "name" field, so an answer that gives
+    the parameter schema alone (no function name anywhere: json_params returns name None) is graded
+    on the parameters only. A name that IS given must still equal the spec's."""
     name, par = json_params(answer or "")
-    if name != schema["name"] or not isinstance(par, dict):
+    if not (name_optional and name is None) and name != schema["name"]:
+        return False
+    if not isinstance(par, dict):
         return False
     props = par.get("properties")
     want = schema["parameters"]["properties"]

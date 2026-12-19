@@ -10,8 +10,16 @@ from crypsis.data.concepts import (
     select_topics,
     text_id,
 )
-from crypsis.data.pools import build_free_pool, directive, dolly_rows, split_holdout
+from crypsis.data.pools import (
+    build_free_pool,
+    directive,
+    dolly_rows,
+    draw_texts,
+    split_holdout,
+    unseen_texts,
+)
 
 __all__ = ["CONCEPT_SPLITS", "ConceptSet", "ConceptSplit", "ConceptTexts", "LabelMap",
            "RequestMap", "TaskPool", "build_free_pool", "clean_negatives", "directive",
-           "dolly_rows", "select_topics", "split_holdout", "text_id"]
+           "dolly_rows", "draw_texts", "select_topics", "split_holdout", "text_id",
+           "unseen_texts"]

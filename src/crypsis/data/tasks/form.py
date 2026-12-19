@@ -205,6 +205,18 @@ class LanguageID:
         (_, label), = self._model.f.predict(text, 1, 0.0, "replace")
         return label.replace("__label__", "")
 
+    def predict(self, x: str) -> tuple[str, float]:
+        """(ISO code, probability) of the top fastText prediction, with no letters filter ("" when
+        fastText returns nothing). = the graded races' `answer_language` (capability_heldout);
+        `top` (the trainer's lid_top) differs only on a text without letters (it returns None)."""
+        if self._model is None:
+            self.top("a")  # loads the model (raises LIDUnavailable when it cannot)
+        pred = self._model.f.predict(" ".join((x or "").split()), 1, 0.0, "replace")
+        if not pred:
+            return "", 0.0
+        prob, label = pred[0]
+        return label.replace("__label__", ""), float(prob)
+
     def is_language(self, x: str, concept: str) -> bool:
         """The answer's most likely language is the one `concept` ("German language") asks for."""
         return self.top(x) == LANG_CODES[concept]
