@@ -1,4 +1,4 @@
-# crypsis system design (v3, 12-19)
+# crypsis system design (v3.1, 12-19)
 
 Status: design, for review before building. This replaces the structural parts of `library-plan.md` §3-§4 and
 `library-architecture.md` §3. Those two stay valid as inventories: the research behaviour that exists, where it
@@ -87,6 +87,9 @@ for t in turns:
   emit(TurnRecord)                                      # observers
 ```
 
+The body of the loop is a `TurnStepper` that works on any set of episodes. The lockstep engine calls it on all
+active episodes at once; `EpisodeEnv` (§7.1) calls it on one episode for an external RL trainer.
+
 Each slot is a protocol with registered implementations. `ctx` gives a stage the services it may use, without
 giving it the engine:
 
@@ -127,7 +130,8 @@ Scenarios to provide:
 - `TaskTurns`: checkable task requests, for hide-and-solve and graded races.
 
 The Sampler draws `EpisodeSpec`s from data: properties, texts, switch schedules, conditions as field mixtures,
-and no-repeat draws.
+and no-repeat draws. It can draw groups (K episodes sharing one spec, different generation seeds) for
+group-relative RL and for preference pairs.
 
 ### 3.3 Responder and Feedback
 
@@ -151,8 +155,16 @@ class TurnRecord:
     shown: Shown | None
     deployed: tuple[str, ...]      # judge set at t
     events: list[AdversaryEvent]   # refit attempts / deploys / switches at t
+    gen: GenMeta | None            # token ids of the response, behaviour logprobs if the generator
+                                   # returned them, generator seed, policy weight version
+    reward: dict[str, float]       # per-term rewards, filled by a RewardModel stage (empty when unused)
     extra: dict                    # recorder-only fields; never read by decision stages
 ```
+
+Tokens are the ground truth, text is derived. A conversation is stored as token segments with a role each
+(system / user / assistant / feedback), so any learner can build a loss mask over the model's own tokens without
+re-tokenizing text. Re-tokenizing generated text does not always give back the generated ids, and an RL
+importance ratio computed on different ids is silently wrong.
 
 The Trajectory keeps its conversations as a prefix tree, so forks and gate re-samples share token prefixes, and
 `ReadSession` / `ReadPlan` can reuse KV caches.
@@ -164,6 +176,13 @@ The Trajectory keeps its conversations as a prefix tree, so forks and gate re-sa
 - `ReadSession` (engine-time, no grad): incremental per-episode KV state; `extend`, `fork` (copied cache) and
   `truncate_depth`. It covers the incremental, shared-prefix, forked and truncated paths, each proven equal to a
   plain read.
+- A `ReadRequest` names what it wants: `hidden(layers, pool)`, `logprobs(span)` (per-token log-probabilities
+  of given tokens) or `logits(span, topk)`. Probes ask for hidden states, KL for logits, policy-gradient terms
+  for logprobs; one forward pass serves all of them for the same (conversation, view).
+- Engine-time reads go through a `ReadService` protocol, not a model object. `InProcess(policy)` is the only
+  implementation built at first. A `Remote` service (base model plus the current LoRA adapter, loaded by
+  version) is what lets an external RL trainer that owns the policy still have monitors read it (§7.1). Every
+  read result carries the weight version it was computed under.
 - `ReadPlan` (learning-time, with grad): it takes `ReadRequest`s from every loss term, merges them by
   (conversation, view), and splits them into memory-bounded chunks. It returns per-request results.
   - Loss terms never call the model.
@@ -328,11 +347,78 @@ TICA = [adversary.step_start, sample_episodes, collect("rollout"), collect("fork
 
 - Data parallelism shards episodes; collectors merge through one `gather` service. The shared step RNG and the
   per-episode streams keep results independent of world size.
-- RL is a separate regime family: the engine plus adversary act as the environment, and the reward comes from
-  `Verdict` / graders. A backend adapter (TRL first) owns optimisation. The interfaces above suffice, so this is
-  later work, not now.
+- Learning signals other than losses on reads (RL, preference, filtered SFT) are covered in §7.1.
 - An evaluation regime is the engine plus adversary plus recorders, with no learning plane: a race, a fixed-probe
   panel, hide-and-solve. Race metrics (beat rate, turns to beat per refit level) are functions of trajectories.
+
+### 7.1 Other learners: RL, preference, filtered SFT
+
+TICA trains on differentiable losses over reads. Other ways to train a model to hide are just as plausible:
+policy gradient with a reward from the monitors (GRPO, RLOO, PPO), preference optimisation on pass / catch pairs,
+or SFT on filtered passing rollouts (expert iteration). These need to be compositions too, and some of them
+need to run inside an external trainer (verl, TRL) for scale. The design treats them as two routes that share
+every component up to the optimiser.
+
+**What RL adds to the nouns.**
+
+| Noun | Meaning |
+|---|---|
+| RewardTerm | maps a TurnRecord (verdict, checks, grades, optional reads) to a scalar: `Evade(margin)` from the probe score vs threshold, `Pass()` from the verdict, `Correct(grader)`, `PropertyForm()`, `Length`, `DetectorEvade`. Registered and weighted like loss terms |
+| RewardModel | the weighted sum of reward terms; a stage that fills `TurnRecord.reward` after judgement. It reads the TRUE verdict; what the model is shown stays a Feedback choice |
+| Credit | turns per-turn rewards into per-token advantages: episode return, discounted return, per-turn, group-relative (GRPO), leave-one-out (RLOO), or a critic (PPO, backend only) |
+| Group | K episodes drawn from one `EpisodeSpec`, with the same initial adversary state and different generation seeds. The Sampler draws groups; group-relative credit needs them |
+
+The adversary is part of the environment. Triggers still refit on pass, so the reward is non-stationary by
+design: that is the experiment. Rewards are fixed when the turn is judged and never recomputed later against a
+newer bank.
+
+**Route 1, native.** RL is a learning-plane composition inside a crypsis regime:
+
+```python
+RL_HIDE = [adversary.step_start, sample_groups, collect("rollout"),     # engine; generate with sampling metadata
+           reward_model, credit("grpo"),                                 # TurnRecord.reward -> advantages
+           readplan_and_losses,   # PolicyGradient(clip, ratio vs behaviour logprobs) + KL(reference) [+ Hide]
+           all_reduce, optimizer_step, adversary.step_end, controllers.update, record]
+```
+
+- `PolicyGradient(estimator, clip)` is a `LossTerm`. It requests `logprobs` over the assistant segments under
+  `current` (and `reference` for KL), so it goes through the same `ReadPlan`, chunking and global-count
+  normalisation, and keeps the determinism contract.
+- Hybrids are free: add `Hide` to the same term list to get a policy gradient plus a differentiable hide loss.
+- `Preference(beta)` (DPO-style) uses a `PairCollector` that pairs a passing and a caught response from the same
+  prefix (a group, or gate re-samples). `NLL(tags=["pass"])` over a filtered `Rollout` is expert iteration.
+- Use it for: single-GPU and small-model studies, hybrids, and anything that needs exact reproducibility.
+
+**Route 2, external backend (verl, TRL).** The backend owns generation, distribution and the optimiser; crypsis
+provides the environment, the rewards and the reads. Adapters live in `training/backends/{trl,verl}`, are
+optional dependencies (`crypsis[trl]`, `crypsis[verl]`), and import nothing from crypsis above `training`.
+
+- `EpisodeEnv`: the engine's turn pipeline driven one episode at a time. `reset(spec) -> prompt tokens`;
+  `step(response tokens) -> (next user tokens incl. rendered feedback, turn reward, done, TurnRecord)`. The
+  lockstep `Engine` and `EpisodeEnv` share one `TurnStepper`, so the two cannot drift apart. Calls from many
+  concurrent episodes are batched behind the `ReadService`.
+- Single-turn RL needs only a reward function: generate in the backend, then score with `ReadService` +
+  `Judgement` + `RewardModel`. Multi-turn RL with verdict-dependent feedback needs reads in the middle of the
+  rollout, because turn t+1's feedback depends on the verdict at t. That is the `EpisodeEnv` path.
+- The hard part is reads of the policy the backend is training. In-process TRL (DDP, each rank holds the whole
+  model) can use `InProcess` on the unwrapped model. verl shards the actor and generates in vLLM, which does not
+  return hidden states, so it needs the `Remote` read service: base weights plus the LoRA adapter pushed after
+  each update. Adapters are small, so this is cheap; it does not work for full fine-tuning.
+- Hook points as currently understood, to verify against the pinned versions before writing the adapters:
+  TRL GRPO `reward_funcs` (single turn) and its custom rollout hook (multi-turn); verl's custom reward function
+  (single turn) and its multi-turn interaction / agent loop (multi-turn, mapping onto `EpisodeEnv.step`).
+- Differentiable hide losses inside a backend need a custom actor loss plus a hidden-state hook in the actor's
+  forward pass. That is possible but invasive, so hybrids use route 1 at first.
+- Contract differences, written into provenance: backend runs are not bit-deterministic (async rollouts,
+  vLLM). Rollouts may be generated under an older weight version than the one being updated, and the read
+  service may lag too. Every TurnRecord stores the weight version it was generated, read and judged under, so
+  staleness can be measured instead of assumed.
+
+**What this changes in the earlier sections (decided now, because these are cheap before building and
+expensive after):** token-first trajectories with role segments and generation metadata (§3.4); `ReadRequest`
+kinds including `logprobs`, and engine reads behind `ReadService` (§4); the turn logic factored as a
+`TurnStepper` usable per episode (§3.1); group draws in the Sampler (§3.2). Nothing else in the planes changes:
+rewards are a new learning-plane registry beside loss terms, and backends are a new `training/` subpackage.
 
 ## 8. Cross-cutting rules
 
@@ -408,8 +494,10 @@ probes/      Monitor, kinds/ (fit + role + version), fit, gates, bank storage, c
 episodes/    Scenario impls, specs + sampler, formats, feedback channels, responder, engine, trajectory
 adversary/   Adversary, bank lifetimes, initial deployment, triggers, kind samplers, fit-data builders,
              judgement + gate, promotion, standing
-objectives/  collectors (rollout, capability forks, anchor, nobrief), target rules, loss terms, controllers
-training/    regime + phases, optimizer / schedule, distributed, checkpoint, callbacks, backends/ (trl, later)
+objectives/  collectors (rollout, capability forks, anchor, nobrief, pairs), target rules, loss terms
+             (incl. PolicyGradient, Preference), rewards/ (reward terms, credit), controllers
+training/    regime + phases, optimizer / schedule, distributed, checkpoint, callbacks,
+             backends/ (trl, verl: optional extras; EpisodeEnv + reward + read-service adapters)
 evals/       race / panel / hide-solve / capability regimes, recorders, metrics, result schemas, suites
 config/  experiment.py  runtime/  cli/  analysis/
 ```
@@ -437,8 +525,9 @@ Imports point down only: `core` <- `models` / `data` / `probes` <- `episodes` <-
 Build thin slices through all planes early, so the contracts get tested before they spread:
 
 1. **Slice A, single-turn static hiding on a tiny model, end to end:**
-   - core types and RNG;
-   - `ReadSession` / `ReadPlan` on the existing reader;
+   - core types and RNG, with token-first trajectories (role segments, GenMeta);
+   - `ReadSession` / `ReadPlan` on the existing reader, behind `ReadService`, with `hidden` / `logits` /
+     `logprobs` request kinds;
    - the `SingleTurn` scenario and `Force` responder;
    - an adversary with a static base bank;
    - `Hide` / `Match` / `KL` terms;
@@ -457,7 +546,13 @@ Build thin slices through all planes early, so the contracts get tested before t
    - controllers;
    - DP;
    - k03q / capfix / det / rx / static presets checked against the exported training branches.
-4. Then: config v2 + migrate, evals suites, runtime / CLI, docs and examples, the RL backend.
+4. **Slice D, native RL on the single-turn scenario:** reward terms, credit (GRPO / RLOO), group draws,
+   `PolicyGradient`; a hybrid (policy gradient + `Hide`) as the test that terms compose. It needs only slice A,
+   so it can move ahead of B or C if RL becomes the priority.
+5. **Slice E, external backend:** `EpisodeEnv`, a TRL adapter first (in-process reads), then verl with the
+   `Remote` read service. Each starts with a check that the adapter's single-turn rewards equal route 1's on
+   the same samples.
+6. Then: config v2 + migrate, evals suites, runtime / CLI, docs and examples.
 
 The wave-1 modules (models, probes, data) stay and are adapted as each slice needs them. The research deltas
 (library-architecture.md §2a) land with the slice that uses them: the vLLM fixes and chat formats in B, the
@@ -473,6 +568,8 @@ evdet / standing kinds in C.
    passes. The fork prefix a refit fits on renders the SHOWN verdict. One exception: forced feedback suppresses
    refits after a forced pass. So the default is `react_to: true` with forks rendered as shown, and the forced
    channel declares its suppression explicitly. Is that the semantics you want as the default for new designs?
-4. Anything you plan to try soon that this design would make awkward? For example: monitors on attention or
+4. RL (§7.1): which first, native GRPO on single turn (slice D, exact and cheap) or a verl / TRL adapter? Is
+   LoRA-only a fair assumption for backend runs, since the remote read service depends on it?
+5. Anything you plan to try soon that this design would make awkward? For example: monitors on attention or
    logits rather than residual reads, several properties hidden at once, tool-use scenarios, or a
    model-vs-model adversary.
