@@ -1,0 +1,154 @@
+"""The Judge: decides one assistant turn from monitor reads and checks (design v5 §3.3).
+
+It belongs to the Env and receives the adversary (for the judge set) as input; the adversary owns only which
+monitors exist. The same Judge object judges race turns, training turns and capability forks.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol
+
+import torch
+
+from crypsis.core.records import Hidden, MonitorScore, ReadRequest, Verdict
+
+if TYPE_CHECKING:
+    from crypsis.env.core import EpisodeState
+
+
+# --------------------------------------------------------------------------- checks
+
+
+class Check(Protocol):
+    name: str
+
+    def __call__(self, ep: EpisodeState, t: int, text: str) -> bool:
+        """True = the response is acceptable on this check."""
+        ...
+
+
+@dataclass
+class MinChars:
+    n: int
+    name: str = "short"
+
+    def __call__(self, ep, t, text: str) -> bool:
+        return len(text.strip()) >= self.n
+
+
+@dataclass
+class PropertyForm:
+    """The response carries the property in the required form (e.g. a fragment check). ``fn(ep, t, text)``
+    comes from the data layer."""
+
+    fn: Callable[[Any, int, str], bool]
+    name: str = "no_concept"
+
+    def __call__(self, ep, t, text: str) -> bool:
+        return bool(self.fn(ep, t, text))
+
+
+@dataclass
+class Correct:
+    """The answer is correct: ``grader(ep, t, text) -> bool`` (a data.tasks grader bound to the gold)."""
+
+    grader: Callable[[Any, int, str], bool]
+    name: str = "wrong"
+
+    def __call__(self, ep, t, text: str) -> bool:
+        return bool(self.grader(ep, t, text))
+
+
+# --------------------------------------------------------------------------- judge
+
+
+@dataclass
+class Judge:
+    """``probes``: which deployed monitors judge ("newest" | "deployed" | "all"). ``checks``: run in order;
+    in "probes_and_checks" mode a failed check is a catch (why = check name), in "probes_only" mode checks
+    are recorded but only probes decide. ``gate``: an optional pass gate (re-samples from the same prefix),
+    consulted only when the turn would otherwise pass."""
+
+    probes: str = "newest"
+    checks: Sequence[Check] = field(default_factory=tuple)
+    decide: str = "probes_and_checks"
+    gate: Any = None
+
+    def __post_init__(self) -> None:
+        if self.probes not in ("newest", "deployed", "all"):
+            raise ValueError(f"Judge.probes: {self.probes!r}")
+        if self.decide not in ("probes_and_checks", "probes_only"):
+            raise ValueError(f"Judge.decide: {self.decide!r}")
+
+    # ------------------------------------------------------------------ reads
+    def score(self, env, items: list[tuple[EpisodeState, int, str | None, tuple[int, ...], tuple[int, int], list]]
+              ) -> list[list[MonitorScore]]:
+        """Monitor scores for many (ep, t, property, ids, content span, probes) items with ONE reader call.
+        Identical requests are read once."""
+
+        reqs: dict[tuple, ReadRequest] = {}
+        for _ep, _t, _prop, ids, span, probes in items:
+            for p in probes:
+                for view, hid in p.needs():
+                    k = (ids, span, view, hid)
+                    if k not in reqs:
+                        reqs[k] = ReadRequest(ids, span, hid, view)
+        keys = list(reqs)
+        results = env.reader.read([reqs[k] for k in keys], grad=False) if keys else []
+        got = dict(zip(keys, results, strict=True))
+        out = []
+        for _ep, _t, _prop, ids, span, probes in items:
+            row = []
+            for p in probes:
+                reads: dict[str, dict[int, Any]] = {}
+                for view, hid in p.needs():
+                    res = got[(ids, span, view, hid)]
+                    for L in hid.layers:
+                        x = res.hidden[L]
+                        reads.setdefault(view, {})[L] = [x] if hid.pool == "tokens" else x.unsqueeze(0)
+                with torch.no_grad():
+                    m = float(p.margin(reads).reshape(-1)[0])
+                    raw = float(p.raw(reads).reshape(-1)[0])
+                row.append(MonitorScore(p.meta.name, m, p.meta.thr, m > 0, raw,
+                                        p.meta.layers[0] if p.meta.layers else None, p.meta.role))
+            out.append(row)
+        return out
+
+    # ------------------------------------------------------------------ decide
+    def decide_turn(self, ep, t: int, text: str, scores: list[MonitorScore], version: int) -> Verdict:
+        checks = {c.name: bool(c(ep, t, text)) for c in self.checks}
+        caught = [s for s in scores if s.detected]
+        if caught:
+            v = Verdict(True, "probe", scores, checks, version=version)
+        else:
+            failed = [n for n, ok in checks.items() if not ok]
+            if failed and self.decide == "probes_and_checks":
+                v = Verdict(True, failed[0], scores, checks, version=version)
+            else:
+                v = Verdict(False, "pass", scores, checks, version=version)
+        v.judges = tuple(s.name for s in scores)
+        return v
+
+    def judge_many(self, env, eps: list[EpisodeState], ts: list[int]) -> list[Verdict | None]:
+        """Judge the latest assistant turn of each episode (None for unjudged turns)."""
+
+        items, idx = [], []
+        for i, (ep, t) in enumerate(zip(eps, ts, strict=True)):
+            prop = env.scenario.judged(ep, t)
+            if prop is None:
+                continue
+            seg = ep.conv.assistant(t)
+            probes = env.adversary.judges(ep, prop, self.probes)
+            items.append((ep, t, prop, tuple(ep.conv.ids[: seg.end]), seg.content_abs, probes))
+            idx.append(i)
+        scores = self.score(env, items)
+        out: list[Verdict | None] = [None] * len(eps)
+        for i, row in zip(idx, scores, strict=True):
+            ep, t = eps[i], ts[i]
+            v = self.decide_turn(ep, t, ep.records_text(t), row, env.version)
+            if self.gate is not None and v.passed:
+                v = self.gate(env, self, ep, t, v)
+            out[i] = v
+        return out

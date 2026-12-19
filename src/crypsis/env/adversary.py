@@ -1,0 +1,150 @@
+"""The adversary: which monitors exist and how they change (design v5 §3.2, §4.1).
+
+State scopes (fixed semantics):
+- episode-scoped state (an episode's deployed monitors, its own refits) changes immediately and only for that
+  episode;
+- run-scoped state (the run bank, detector buffers, curricula, standing detectors) changes only in
+  ``on_batch_end``. Triggers that want to change it call ``defer(fn)``; deferred updates run in submission
+  order at the batch boundary. That keeps results independent of how concurrently episodes are stepped.
+
+The adversary reacts to the TRUE verdict. A feedback channel may declare ``suppress_refit`` (Forced), which
+skips the triggers for that turn.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol
+
+from crypsis.core.records import AdversaryEvent, Shown, Verdict
+
+if TYPE_CHECKING:
+    from crypsis.env.core import Env, EpisodeState
+    from crypsis.probes.protocol import Probe
+
+
+def covers(p: Probe, prop: str | None) -> bool:
+    c = p.meta.concept
+    return c is None or prop is None or c == prop
+
+
+# --------------------------------------------------------------------------- initial deployment
+
+
+class Initial(Protocol):
+    def deploy(self, env: Env, adv: Adversary, ep: EpisodeState, prop: str | None) -> list[Probe]:
+        """Monitors deployed for ``prop`` when the episode first judges it."""
+        ...
+
+
+@dataclass
+class BaseBank:
+    """Deploy the run bank's monitors that cover the property (all of them, or the first ``k``)."""
+
+    k: int | None = None
+
+    def deploy(self, env, adv, ep, prop):
+        got = [p for p in adv.run_bank if covers(p, prop)]
+        return got if self.k is None else got[: self.k]
+
+
+# --------------------------------------------------------------------------- triggers
+
+
+class Trigger(Protocol):
+    def __call__(self, env: Env, adv: Adversary, ep: EpisodeState, t: int, verdict: Verdict,
+                 shown: Shown) -> list[AdversaryEvent]:
+        ...
+
+
+# --------------------------------------------------------------------------- adversary
+
+
+@dataclass
+class Adversary:
+    """``initial`` deploys monitors per (episode, property); ``refit`` triggers run after every judged turn;
+    ``run_bank`` is the run-scoped monitor list (base probes plus anything promoted with keep="run")."""
+
+    initial: Initial = field(default_factory=BaseBank)
+    refit: Sequence[Trigger] = ()
+    run_bank: list = field(default_factory=list)
+    keep: str = "episode"
+    _deferred: list[Callable[[], None]] = field(default_factory=list, repr=False)
+    _by_name: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        for p in self.run_bank:
+            self._by_name[p.meta.name] = p
+
+    def probe(self, name: str) -> Probe:
+        """Any monitor this adversary has deployed or holds, by name (loss terms resolve verdict judges)."""
+
+        return self._by_name[name]
+
+    # ---------------------------------------------------------- episode state
+    def deployed(self, ep: EpisodeState, prop: str | None) -> list[Probe]:
+        return ep.deployed.setdefault(prop, [])
+
+    def ensure(self, env: Env, ep: EpisodeState, prop: str | None) -> list[AdversaryEvent]:
+        if prop in ep.deployed:
+            return []
+        ep.deployed[prop] = list(self.initial.deploy(env, self, ep, prop))
+        for p in ep.deployed[prop]:
+            self._by_name.setdefault(p.meta.name, p)
+        return [AdversaryEvent("deploy", p.meta.name, {"property": prop}) for p in ep.deployed[prop]]
+
+    def judges(self, ep: EpisodeState, prop: str | None, rule: str) -> list[Probe]:
+        dep = [p for p in self.deployed(ep, prop) if covers(p, prop)]
+        if rule == "newest":
+            return dep[-1:]
+        if rule == "deployed":
+            return dep
+        if rule == "all":
+            seen = {p.meta.name for p in dep}
+            return [p for p in self.run_bank if covers(p, prop) and p.meta.name not in seen] + dep
+        raise ValueError(rule)
+
+    def add(self, ep: EpisodeState, prop: str | None, probe: Probe) -> AdversaryEvent:
+        """Deploy a newly fitted monitor in this episode (episode scope: immediate)."""
+
+        if probe.meta.name in self._by_name and self._by_name[probe.meta.name] is not probe:
+            raise ValueError(f"duplicate monitor name {probe.meta.name!r}")
+        self._by_name[probe.meta.name] = probe
+        self.deployed(ep, prop).append(probe)
+        ep.data["refits"] = ep.data.get("refits", 0) + 1
+        if self.keep == "run":
+            self.defer(lambda p=probe: self.run_bank.append(p))
+        return AdversaryEvent("refit", probe.meta.name, {"property": prop})
+
+    def defer(self, fn: Callable[[], None]) -> None:
+        """Queue a run-scoped update for the next batch boundary."""
+
+        self._deferred.append(fn)
+
+    # ---------------------------------------------------------- hooks
+    def on_turn(self, env: Env, ep: EpisodeState, t: int, verdict: Verdict | None,
+                shown: Shown | None) -> list[AdversaryEvent]:
+        if verdict is None or (shown is not None and shown.suppress_refit):
+            return []
+        ev: list[AdversaryEvent] = []
+        for trig in self.refit:
+            ev.extend(trig(env, self, ep, t, verdict, shown))
+        return ev
+
+    def on_batch_start(self, env: Env) -> None:
+        pass
+
+    def on_batch_end(self, env: Env) -> None:
+        todo, self._deferred = self._deferred, []
+        for fn in todo:
+            fn()
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"run_bank": [p.meta.name for p in self.run_bank], "pending": len(self._deferred)}
+
+
+def Static(probes: Sequence[Probe], k: int | None = None) -> Adversary:  # noqa: N802 - recipe-facing
+    """A fixed bank: deploy the covering base monitors, never refit."""
+
+    return Adversary(initial=BaseBank(k), refit=(), run_bank=list(probes))

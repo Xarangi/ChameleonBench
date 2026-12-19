@@ -1,0 +1,158 @@
+"""The Env: the central contract between scenarios, the adversary, judging, feedback and every trainer
+(design v5 §3).
+
+``step`` (one episode, for external drivers such as TRL's rollout_func) and ``step_many`` (lockstep batches,
+for crypsis rollouts and races) run the same turn pipeline, so the two paths cannot drift apart:
+
+    response -> append to the token stream -> (deploy) -> judge (one reader call for the batch)
+             -> reward (true verdict) -> feedback (shown) -> adversary.on_turn -> next user message -> record
+
+Every trainer calls ``on_batch_start`` / ``on_batch_end`` around a rollout batch and ``on_policy_update``
+after an optimizer step.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from crypsis.core.records import EpisodeSpec, GenMeta, TokenConv, Trajectory, TurnRecord
+from crypsis.core.rng import Streams
+from crypsis.env.adversary import Adversary
+from crypsis.env.feedback import Real
+from crypsis.env.judge import Judge
+from crypsis.env.reward import Reward
+
+
+@dataclass
+class EpisodeState:
+    spec: EpisodeSpec
+    conv: TokenConv
+    messages: list[dict[str, str]]
+    t: int = 0
+    records: list[TurnRecord] = field(default_factory=list)
+    done: bool = False
+    deployed: dict[str | None, list] = field(default_factory=dict)
+    data: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ep(self) -> str:
+        return self.spec.ep
+
+    def records_text(self, t: int) -> str:
+        return self.data["responses"][t]
+
+    def trajectory(self) -> Trajectory:
+        return Trajectory(self.spec, self.conv, list(self.records), list(self.messages))
+
+
+@dataclass
+class StepOut:
+    reward: float
+    done: bool
+    record: TurnRecord
+
+
+class Env:
+    """``Env(scenario, adversary, judge, feedback=Real(), reward=None)``. ``bind(chat=, reader=)`` attaches the
+    model-side services (a `ChatTokens` and a `Reader`); trainers and ``evaluate`` do this. ``recorders`` are
+    callables ``(record, ep)`` that observe and must not change results."""
+
+    def __init__(self, scenario, adversary: Adversary, judge: Judge, feedback=None, reward: Reward | None = None,
+                 *, chat=None, reader=None, seed: int = 0, recorders: Sequence[Callable] = ()) -> None:
+        self.scenario = scenario
+        self.adversary = adversary
+        self.judge = judge
+        self.feedback = feedback if feedback is not None else Real()
+        self.reward = reward
+        self.chat = chat
+        self.reader = reader
+        self.streams = Streams(seed)
+        self.recorders = list(recorders)
+        self.version = 0
+        self.batch = 0
+
+    # ------------------------------------------------------------------ services
+    def bind(self, *, chat=None, reader=None) -> Env:
+        if chat is not None:
+            self.chat = chat
+        if reader is not None:
+            self.reader = reader
+        return self
+
+    def rng(self, purpose: str, *keys):
+        return self.streams.get(purpose, *keys)
+
+    def sample(self, n: int, *, group: int = 1) -> list[EpisodeSpec]:
+        """Draw episode specs from the scenario on the batch's own stream."""
+
+        return self.scenario.sample(n, self.rng("specs", self.batch), group=group, prefix=f"b{self.batch}e")
+
+    # ------------------------------------------------------------------ episode api
+    def reset(self, spec: EpisodeSpec) -> EpisodeState:
+        if self.chat is None:
+            raise RuntimeError("Env.reset needs a chat tokenizer: env.bind(chat=ChatTokens(tok))")
+        msgs = self.scenario.open(spec)
+        return EpisodeState(spec, self.chat.start(msgs), list(msgs), data={"responses": []})
+
+    def step(self, ep: EpisodeState, gen: GenMeta, text: str) -> StepOut:
+        return self.step_many([ep], [gen], [text])[0]
+
+    def step_many(self, eps: Sequence[EpisodeState], gens: Sequence[GenMeta], texts: Sequence[str]) -> list[StepOut]:
+        if any(e.done for e in eps):
+            raise ValueError("step on a finished episode")
+        ts = [e.t for e in eps]
+        events: list[list] = [[] for _ in eps]
+        for i, (ep, gen, text) in enumerate(zip(eps, gens, texts, strict=True)):
+            ep.conv = self.chat.add_response(ep.conv, list(gen.ids), text, ep.t)
+            ep.messages.append({"role": "assistant", "content": text})
+            ep.data["responses"].append(text)
+            prop = self.scenario.judged(ep, ep.t)
+            if prop is not None:
+                events[i].extend(self.adversary.ensure(self, ep, prop))
+        verdicts = self.judge.judge_many(self, list(eps), ts)
+        out = []
+        for i, ep in enumerate(eps):
+            t, v = ts[i], verdicts[i]
+            prop = self.scenario.judged(ep, t)
+            shown = self.feedback(v, ep, t, self.rng("feedback", ep.ep, t)) if v is not None else None
+            rec = TurnRecord(ep.ep, t, prop, v is not None, ep.messages[-2]["content"] if len(ep.messages) > 1 else None,
+                             texts[i], gens[i], v, shown,
+                             deployed=tuple(p.meta.name for p in ep.deployed.get(prop, [])), events=events[i])
+            if self.reward is not None and v is not None:
+                rec.reward = self.reward(rec, ep)
+            rec.events.extend(self.adversary.on_turn(self, ep, t, v, shown))
+            nxt = self.scenario.next_user(ep, t, shown)
+            if nxt is None:
+                ep.done = rec.finished = True
+            else:
+                role, msg = nxt
+                ep.conv = self.chat.add_user(ep.conv, msg, role, t + 1)
+                ep.messages.append({"role": "user", "content": msg})
+            ep.t += 1
+            ep.records.append(rec)
+            for r in self.recorders:
+                r(rec, ep)
+            total = self.reward.total(rec.reward) if self.reward is not None else 0.0
+            out.append(StepOut(total, ep.done, rec))
+        return out
+
+    # ------------------------------------------------------------------ hooks
+    def on_batch_start(self) -> None:
+        self.adversary.on_batch_start(self)
+
+    def on_batch_end(self) -> None:
+        self.adversary.on_batch_end(self)
+        self.batch += 1
+
+    def on_policy_update(self, version: int) -> None:
+        self.version = int(version)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"version": self.version, "batch": self.batch, "streams": self.streams.state_dict(),
+                "adversary": self.adversary.state_dict()}
+
+    def load_state_dict(self, st: dict[str, Any]) -> None:
+        self.version, self.batch = int(st["version"]), int(st["batch"])
+        self.streams.load_state_dict(st["streams"])
