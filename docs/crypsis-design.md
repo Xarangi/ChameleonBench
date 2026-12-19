@@ -359,6 +359,33 @@ logs, and computes the KL to the adapter-off reference with PEFT. crypsis adds t
 - Version compatibility with the venv (transformers 5.14.1, torch 2.9.1) must be checked before installing TRL
   on `/project`.
 
+### 6.1 As built (12-19; trainers/trainer.py, TRL 1.20.0)
+
+The spike chose the TRL subclass; the accelerate fallback was not needed.
+
+- `cx.make_trainer(policy, env, args=GRPOConfig, losses={term: w}, pg_weight, ...)` builds one class
+  (`CrypsisMixin` + `GRPOTrainer`). `pg_weight=0` is the read-loss trainer: there is no separate class.
+- Dataset rows are episode slots, so TRL's repeat sampler forms the groups. `rollout_func` draws one spec per
+  distinct slot from `env.rng("slot", env.batch, ...)`; group members share the spec (`ep.gK`). It runs the
+  lockstep `rollout` in eval mode with HF generation. Each trajectory becomes one row: the prompt is everything
+  before the first assistant segment, the completion is the rest, `env_mask` is the assistant loss mask, and
+  `logprobs` is None (TRL recomputes them).
+- TRL permutes the batch along dimension 0, so trajectories travel as `cx_traj` lists and the per-term global
+  counts as separate 0-dim tensors `cx_counts{j}`.
+- Loss = `pg_weight * TRL loss + sum_j w_j * sum_j * world * GA / steps_per_generation / global_count_j`. This
+  makes it invariant to GA and to the world size; tested for GA 1 vs 2 and for 2 processes vs 1.
+- Requirements: `steps_per_generation == GA` and `num_iterations == 1` (one rollout per optimizer step). No
+  reentrant gradient checkpointing, because hook losses need non-reentrant checkpointing.
+- Data parallelism:
+  - Read-loss forwards run on the unwrapped module. Under DDP, TRL's forward through the wrapper still runs in
+    the step (weighted 0 when `pg_weight` is 0), so the reducer all-reduces the read-loss gradients too.
+  - Run-scoped adversary updates merge every rank's items through `env.gather` (accelerate `gather_object`).
+  - Not yet synchronised across ranks: detector buffers that change mid-batch.
+- Resume: `crypsis_state.pt` stores the Env state (batch counter, streams, adversary) at checkpoints, and
+  resumes exactly at generation boundaries.
+- `EnvCallback.on_step_end` sets the policy's weights version and calls `env.on_policy_update`.
+- DPO and SFT use TRL unchanged, with data from `cx.pairs` and `cx.passing` (conversational rows).
+
 ## 7. Evaluation
 
 `cx.evaluate(policy, env, episodes, seeds, recorders) -> Results`. Results hold trajectories and compute metrics
