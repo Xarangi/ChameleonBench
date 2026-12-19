@@ -74,6 +74,9 @@ class Env:
         self.gate_generate = None  # optional sampling generator for a pass gate (evaluate sets it)
         self.version = 0
         self.batch = 0
+        # gather(obj) -> [obj from every process]: run-scoped adversary updates merge every process's
+        # items before deciding, so data-parallel runs stay identical across ranks (trainers set it)
+        self.gather = lambda obj: [obj]
 
     # ------------------------------------------------------------------ services
     def bind(self, *, chat=None, reader=None, generate=None) -> Env:

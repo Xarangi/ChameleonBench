@@ -124,7 +124,9 @@ class PerBatch:
         return []
 
     def on_batch_end(self, env, adv) -> None:
-        self._items.append(self._batch)
+        parts = env.gather(self._batch)  # every process's judged turns (one part without data parallelism)
+        merged = sorted((x for part in parts for x in part), key=lambda x: (x["ep"], x["t"]))
+        self._items.append(merged)
         self._batch = []
         while len(self._items) > self.window:
             self._items.popleft()

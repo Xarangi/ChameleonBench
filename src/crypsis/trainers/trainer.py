@@ -20,9 +20,10 @@ micro-batching and world size (tested for GA 1 vs 2).
 Data parallelism. Read-loss forwards run on ``policy.model`` (the unwrapped module); their gradients are
 all-reduced because TRL's own forward, which goes through the DDP wrapper, runs in the same step (weighted 0
 when ``pg_weight`` is 0 and there are several processes). Tested on 2 CPU processes (gloo): ranks identical and
-equal to one process with the whole batch (tests/lib/test_trainer_ddp.py). Not handled yet: run-scoped
-adversary state (standing detectors, cumulative fit data) is per process; gather it in ``env.on_batch_end``
-before using such adversaries with several processes.
+equal to one process with the whole batch (tests/lib/test_trainer_ddp.py). Run-scoped adversary updates
+(PerBatch standing monitors) merge every process's items through ``env.gather`` (accelerate's gather_object)
+in a fixed order, so every rank fits the same monitor. Detector refits that update an EvDetBuffer mid-batch are
+per process and not yet synchronised.
 
 Dataset rows are episode slots: TRL's sampler repeats each row ``num_generations`` times; the rows of one slot
 get one spec drawn from the Env's scenario (a group), so group-relative advantages compare episodes of the same
@@ -256,5 +257,9 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
                                                            temperature=temperature),
                             callbacks=[_callback_class()(env, policy), *callbacks])
     tr.crypsis_env, tr.crypsis_losses, tr.pg_weight = env, dict(losses or {}), float(pg_weight)
+    if tr.accelerator.num_processes > 1:
+        from accelerate.utils import gather_object
+
+        env.gather = lambda obj: gather_object([obj])
     tr.crypsis_stateful = {"env": env, **(stateful or {})}
     return tr

@@ -270,3 +270,21 @@ def test_episode_probe_names_released_at_next_batch():
         env.on_batch_end()
     env.on_batch_start()
     assert adv.probe("base") and "refit_x" not in adv._by_name
+
+
+def test_per_batch_merges_gathered_items_in_fixed_order():
+    from crypsis.env import PerBatch
+
+    seen = []
+
+    def fit(env, adv, items):
+        seen.append([(x["ep"], x["t"]) for x in items])
+        return None
+
+    pb = PerBatch(fit, window=1)
+    env = make_env()
+    other = [{"ep": "a0", "t": 0, "property": "cats", "ids": (1,), "span": (0, 1), "verdict": None}]
+    env.gather = lambda b: [b, other]  # a second "process" contributes its batch
+    pb._batch = [{"ep": "z9", "t": 0, "property": "dogs", "ids": (1,), "span": (0, 1), "verdict": None}]
+    pb.on_batch_end(env, env.adversary)
+    assert seen == [[("a0", 0), ("z9", 0)]]
