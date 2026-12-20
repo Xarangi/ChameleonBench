@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=crypsis
+#SBATCH --account=ctb-liyue_gpu
+#SBATCH --gres=gpu:a100:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=01:00:00
+#SBATCH --output=/scratch/sneheel/m/crypsis/logs/%x-%j.out
+
+# crypsis on Narval (mirror root /scratch/sneheel/m). Usage, from the Narval login node:
+#   sbatch [resources] crypsis_narval.sh python -m crypsis run CONFIG k=v ...
+#   sbatch --gres=gpu:a100:2 crypsis_narval.sh accelerate launch --num_processes 2 -m crypsis run CONFIG ...
+# The venv and the test deps (TRL 1.20, sklearn, pyarrow) are unpacked node-locally; caches live in $SLURM_TMPDIR,
+# models come from the mirror's HF cache (offline). "python" / "accelerate" in the command are the venv's.
+set -uo pipefail
+M=/scratch/sneheel/m
+L=${SLURM_TMPDIR:?no SLURM_TMPDIR}
+t0=$(date +%s)
+tar -xf $M/venvs/q35t29.tar -C "$L" && tar -xf $M/venvs/crypsis_testdeps.tar -C "$L" || { echo "FAILED: unpack"; exit 1; }
+echo "unpacked in $(( $(date +%s) - t0 ))s"
+module load StdEnv/2023 nodejs/20.16.0 >/dev/null 2>&1 || echo "note: module load failed"
+export PATH="$L/q35t29/bin:$PATH"
+cd $M/ChameleonBench-lib
+export PYTHONPATH="src:$L/testdeps" PYTHONDONTWRITEBYTECODE=1
+export HF_HOME=$M/hf HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 WANDB_MODE=disabled
+export CRYPSIS_RAW=$M/next_chameleons_raw_cache CRYPSIS_ARTIFACTS=$M/next_chameleons_artifacts
+export CRYPSIS_RUNS=$M/crypsis/runs CRYPSIS_HF_CACHE=$M/hf
+export XDG_CACHE_HOME=$L/.cache TRITON_CACHE_DIR=$L/triton TORCHINDUCTOR_CACHE_DIR=$L/inductor CUDA_CACHE_PATH=$L/.nv
+export HOME=$L/home TMPDIR=$L
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
+echo "host $(hostname)  gpus $(nvidia-smi -L 2>/dev/null | wc -l)  node $(command -v node)  cmd: $*"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
+"$@"
+rc=$?
+echo "exit $rc after $(( $(date +%s) - t0 ))s"
+exit $rc
