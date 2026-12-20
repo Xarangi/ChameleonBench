@@ -1,0 +1,4 @@
+# k03: trained from scratch with the k03q objective (the capability block's cap_free_min_chars 0 is a CapForks
+# field, not built in this preset).
+base: k03q.yaml
+run: {name: k03-4b}

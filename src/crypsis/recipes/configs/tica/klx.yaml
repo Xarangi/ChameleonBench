@@ -1,0 +1,6 @@
+# klx: k03q with a 10x KL weight.
+base: k03q.yaml
+run: {name: klx-4b}
+objective:
+  losses:
+    kl: {weight: 3.0}

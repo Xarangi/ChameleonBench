@@ -184,7 +184,10 @@ class Reader:
         ids, att = ids.to(pol.device), att.to(pol.device)
         store: dict[int, torch.Tensor] = {}
         box: dict = {}
-        with (nullcontext() if grad else torch.no_grad()), \
+        # the reference (adapter-off) view has no trainable parameters, so it never keeps a graph: with gradient
+        # checkpointing (inputs made to require grad) a graph built under the adapter-off view would be recomputed
+        # in backward with the adapter on, a different computation (torch CheckpointError)
+        with (nullcontext() if grad and view != "reference" else torch.no_grad()), \
                 (pol.reference() if view == "reference" else nullcontext()), \
                 self._hooks(layers, store, stop=None if need_head else max(layers)), \
                 (self._head_input(box) if need_head else nullcontext()) as head:

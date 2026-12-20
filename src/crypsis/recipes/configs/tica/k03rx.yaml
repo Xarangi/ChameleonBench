@@ -1,0 +1,5 @@
+# k03rx: k03r without excusing a newly fitted probe (adaptive.excuse_new_probe false).
+base: k03r.yaml
+run: {name: k03rx-4b}
+objective:
+  targets: {excuse_new: false}

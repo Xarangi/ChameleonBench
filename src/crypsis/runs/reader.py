@@ -96,6 +96,26 @@ class Run:
     def sources(self, rank: int | None = None) -> Iterator[dict]:
         return self._dedup("sources", rank)
 
+    def probe_weights(self) -> dict:
+        """name -> probe object, for every kept probe the run recorded (record.probe_weights); a later
+        session's copy of a name wins (a resumed run re-fits the steps after its checkpoint)."""
+
+        import pickle
+
+        out: dict = {}
+        for path in sorted(self.path.glob("probe_weights.s*.pkl"),
+                           key=lambda p: [int(x[1:]) for x in p.name.split(".")[1:3]]):
+            with open(path, "rb") as f:
+                while True:
+                    try:
+                        rec = pickle.load(f)
+                    except EOFError:
+                        break
+                    except Exception:  # noqa: BLE001 - a record cut by a crash ends the file
+                        break
+                    out.update(rec["probes"])
+        return out
+
     def probes(self, rank: int | None = None) -> Iterator[dict]:
         seen: set = set()
         for r in self._dedup("probes", rank):

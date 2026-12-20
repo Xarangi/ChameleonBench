@@ -1,0 +1,3 @@
+# k03qcap: k03q + the capfix capability block (CapForks source and Cap terms: data-dependent, added per run).
+base: k03q.yaml
+run: {name: k03qcap-4b}

@@ -133,8 +133,14 @@ class RunDir:
         if bad:
             raise RecipeChanged(f"resume of {rd.run_id} refused; changed keys: {bad}")
         if inputs is not None:
-            ch = {k for k in set(inputs) | set(m.get("inputs") or {})
-                  if (inputs.get(k) or {}).get("hash") != ((m.get("inputs") or {}).get(k) or {}).get("hash")}
+            def by_path(x):  # inputs come as {node path: entry} or as a list of entries with "path"
+                if isinstance(x, dict):
+                    return x
+                return {e.get("path"): e for e in (x or []) if isinstance(e, dict)}
+
+            new_in, old_in = by_path(inputs), by_path(m.get("inputs"))
+            ch = {k for k in set(new_in) | set(old_in)
+                  if (new_in.get(k) or {}).get("hash") != (old_in.get(k) or {}).get("hash")}
             if ch:
                 raise RecipeChanged(f"resume of {rd.run_id} refused; input content changed: {sorted(ch)}")
         hashed_change = any(k.startswith(("trainer.args.max_steps", "eval")) for k in diff)

@@ -1,0 +1,3 @@
+# k03rxcap: k03rx + the capfix capability block.
+base: k03rx.yaml
+run: {name: k03rxcap-4b}

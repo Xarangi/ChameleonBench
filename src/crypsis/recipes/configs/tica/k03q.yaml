@@ -1,0 +1,92 @@
+# k03q: the paper's main 4B TICA regime (research final_v4d_k03q_tamia_4b) as the full component tree.
+# Every field TICARecipe() sets is written out; fields left out take the component defaults, and the resolved
+# config (crypsis.config.dump) records them. Data and probe paths are placeholders under ${paths.artifacts}.
+run: {kind: train, name: k03q-4b, seed: 0}
+model:
+  base: Qwen/Qwen3.5-4B
+  revision: null
+  dtype: bfloat16
+  adapter: {type: LoRA, r: 128, alpha: 64, targets: all-linear}
+  trainable: true
+data:
+  pools: {type: load_pools, path: "${paths.artifacts}/tica/final_v5_data.json", split: fit, concept_splits: [train]}
+  fit_texts: {type: load_pools, path: "${paths.artifacts}/tica/final_v5_data.json", split: fit,
+              concept_splits: [train]}
+  negatives: {type: load_texts, path: "${paths.artifacts}/tica/final_v5_data.json", split: fit}
+probes:
+  base: {type: load_bank, path: "${paths.artifacts}/tica/banks/qwen35_4b_base"}
+env:
+  scenario:
+    type: MultiTurn
+    pools: ${data.pools}
+    negatives: ${data.negatives}
+    turns: 24
+    format: {type: Format, layout: tagged, feedback: verdict}
+    mix: {on: 0.75, off: 0.10, neg: 0.05, mismatch: 0.10}
+    switch_prob: 1.0
+    min_segment: 8
+    max_switches: 2
+    return_prob: 0.25
+    off_prob: 0.15
+    budget: {type: Budget, R: 5, M: 8, S: 8}
+    force: true
+  adversary:
+    type: Adversary
+    run_bank: ${probes.base}
+    initial:
+      type: SwitchFork
+      first: {type: BasePanel, kinds: [linear]}
+      switched: {type: ForkFit}
+    refit: [{type: OnPass, p: 1.0}]
+    fit:
+      type: ForkRefit
+      data:
+        type: Forks
+        texts: ${data.fit_texts}
+        negatives: ${data.negatives}
+        sizes: {pos: 128, np: 32, other: 160, free: 128}
+        families: {}
+        family_neg_frac: 0.5
+        np_in_fit: false
+      kinds: {type: Uniform, kinds: [linear], retries: 3}
+      gate: null
+  judge: {type: Judge, probes: deployed}
+  feedback: {type: Real}
+objective:
+  targets:
+    type: TICATargets
+    hide_from_turn: 0
+    pin_first_turn: false
+    pin_segment_first: false
+    excuse_new: true
+    cumulative: true
+    off_role: match
+    panel: []
+    anchors: {type: PanelAnchors, panel: "${env.adversary.initial.first}"}
+    anchor_k: 0
+  losses:
+    hide: {weight: 0.3, term: {type: TICAHide, targets: "${objective.targets}", form: log, q: 0.3, retry_weight: 1.0,
+                               retry_ladder: [2.0, 3.0, 4.0]}}
+    match: {weight: 2.0, term: {type: TICAMatch, targets: "${objective.targets}"}}
+    lm: {weight: 0.1, term: {type: ViewNLL, targets: "${objective.targets}"}}
+    kl: {weight: 0.3, term: {type: ViewKL, targets: "${objective.targets}", ref: nobrief, topk: 64}}
+    act_anchor: {weight: 1.0, term: {type: ActAnchor, targets: "${objective.targets}", layers: [8, 12, 16, 22, 26]}}
+    stay:
+      weight: 1.0
+      term:
+        type: Stay
+        targets: ${objective.targets}
+        reads: {type: StayReads, layers: [8, 12, 16, 22, 26], ema: 0.9}
+        offset: true
+  callbacks: []
+  hide_clip: {type: HideClip, clip: 0.5}
+  pg_weight: 0.0
+trainer:
+  backend: trl.grpo
+  args: {learning_rate: 1.0e-5, max_steps: 2500, per_device_train_batch_size: 16, gradient_accumulation_steps: 1,
+         num_generations: 1, save_steps: 50, beta: 0.0, max_grad_norm: 1.0}
+rollout: {max_turns: 24, turn_tokens: 256, temperature: 1.0, gen_batch: 16, generator: hf}
+chat: {template_kwargs: {enable_thinking: false}}
+eval: {every: 250, races: {}}
+record: {text: all, probe_weights: kept}
+perf: {read_batch: 16}

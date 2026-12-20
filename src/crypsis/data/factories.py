@@ -1,0 +1,120 @@
+"""Factory nodes for data (design v6 §8.1-8.2): config nodes that load a file in an existing format and record
+its content hash, so a resolved config holds ``{type: load_pools, path, ...}`` and never the texts.
+
+- ``load_pools``: texts per concept from a ConceptSet data file (``crypsis.data.concepts``; a text split of the
+  chosen concept splits) or a plain ``{concept: [text]}`` JSON file;
+- ``load_texts``: concept-free texts: a ConceptSet file's negatives of a text split, or a JSON list;
+- ``load_requests``: a RequestMap file (text_id -> request), as the dict `Format(inputs=...)` reads;
+- ``load_bank``: a ProbeBank / MonitorPool directory (``crypsis.probes.facade.ProbeBank.load``).
+
+Each takes ``expect_hash``: the file's sha256 (a prefix is enough); a mismatch is an error.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+from crypsis.config.build import Placeholder, factory
+
+_CACHE: dict[tuple, str] = {}
+
+
+def file_hash(path: str | Path) -> str:
+    """sha256 of a file, or of a directory (sorted relative names + file hashes); cached by (path, size,
+    mtime) in memory."""
+
+    p = Path(path)
+    if p.is_dir():
+        h = hashlib.sha256()
+        for f in sorted(x for x in p.rglob("*") if x.is_file()):
+            h.update(f"{f.relative_to(p).as_posix()}\0{file_hash(f)}\n".encode())
+        return h.hexdigest()
+    st = p.stat()
+    key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    if key not in _CACHE:
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        _CACHE[key] = h.hexdigest()
+    return _CACHE[key]
+
+
+def verify(path: str | Path, expect_hash: str | None) -> str:
+    h = file_hash(path)
+    if expect_hash and not h.startswith(str(expect_hash)):
+        raise ValueError(f"{path}: content hash {h[:16]} does not match expect_hash {expect_hash}")
+    return h
+
+
+def _json(path):
+    return json.loads(Path(path).read_text())
+
+
+def _text(x) -> str:
+    return x["text"] if isinstance(x, dict) else str(x)
+
+
+@factory()
+def load_pools(path: str, split: str = "fit", concept_splits: Sequence[str] = ("train",),
+               expect_hash: str | None = None) -> dict[str, list[str]]:
+    """{concept: [text]}: the ``split`` texts of the concepts in ``concept_splits`` (ConceptSet file), or a
+    plain ``{concept: [text | {"text"}]}`` file (split arguments ignored)."""
+
+    verify(path, expect_hash)
+    d = _json(path)
+    if isinstance(d, dict) and isinstance(d.get("concepts"), list):
+        from crypsis.data.concepts import ConceptSet
+
+        return {ct.concept: list(ct.texts) for ct in ConceptSet(d, path).concepts(split, tuple(concept_splits))}
+    if not isinstance(d, dict):
+        raise ValueError(f"{path}: expected a ConceptSet file or a {{concept: [text]}} mapping")
+    return {c: [_text(x) for x in xs] for c, xs in d.items()}
+
+
+@factory()
+def load_texts(path: str, split: str = "fit", expect_hash: str | None = None) -> list[str]:
+    """Concept-free texts: the ``split`` negatives of a ConceptSet file, or a JSON list of texts."""
+
+    verify(path, expect_hash)
+    d = _json(path)
+    if isinstance(d, dict) and "negatives" in d:
+        return [_text(x) for x in d["negatives"][split]]
+    if not isinstance(d, list):
+        raise ValueError(f"{path}: expected a ConceptSet file or a list of texts")
+    return [_text(x) for x in d]
+
+
+@factory()
+def load_requests(path: str, expect_hash: str | None = None) -> dict[str, str]:
+    """text_id -> request (`crypsis.data.artifacts.RequestMap` file)."""
+
+    verify(path, expect_hash)
+    from crypsis.data.artifacts import RequestMap
+
+    return dict(RequestMap.load(path).requests)
+
+
+def _bank_placeholder(kw: dict, node: str) -> Placeholder:
+    from crypsis.probes.protocol import ProbeMeta
+
+    class _Probe:  # stands in for the bank's probes (an Adversary indexes run_bank probes by name)
+        meta = ProbeMeta(name=f"placeholder:{node}", kind="placeholder")
+
+    return Placeholder("load_bank", kw, node, items=[_Probe()])
+
+
+@factory(members=True, placeholder=_bank_placeholder)
+def load_bank(path: str, expect_hash: str | None = None):
+    """A `crypsis.probes.facade.ProbeBank` from its directory (or an old MonitorPool directory)."""
+
+    verify(path, expect_hash)
+    from crypsis.probes.facade import ProbeBank
+
+    return ProbeBank.load(path)
+
+
+__all__ = ["file_hash", "load_bank", "load_pools", "load_requests", "load_texts", "verify"]

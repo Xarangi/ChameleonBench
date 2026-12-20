@@ -61,11 +61,15 @@ class CheckPassed(RewardTerm):
         return float(rec.verdict.checks.get(self.check, False))
 
 
-def Correct() -> CheckPassed:  # noqa: N802 - reads like the other terms in recipes
+def CorrectReward() -> CheckPassed:  # noqa: N802 - reads like the other terms in recipes
+    """1 if the judge's `Correct` check passed (reward term "correct")."""
+
     return CheckPassed("wrong", "correct")
 
 
-def PropertyForm() -> CheckPassed:  # noqa: N802
+def FormReward() -> CheckPassed:  # noqa: N802
+    """1 if the judge's `PropertyForm` check passed (reward term "property_form")."""
+
     return CheckPassed("no_concept", "property_form")
 
 
@@ -91,10 +95,19 @@ class Custom(RewardTerm):
 
 
 class Reward:
-    """``Reward({term: weight, ...})``. ``__call__`` returns the per-term values (stored in
+    """``Reward({term: weight, ...})``, or in config form ``Reward(terms={name: {"term": term, "weight": w}})``
+    (``name`` must equal the term's name). ``__call__`` returns the per-term values (stored in
     ``TurnRecord.reward``); ``total`` the weighted sum."""
 
-    def __init__(self, terms: dict[RewardTerm, float]) -> None:
+    def __init__(self, terms: dict) -> None:
+        if all(isinstance(k, str) for k in terms):
+            named = {}
+            for k, spec in terms.items():
+                t, w = spec["term"], float(spec.get("weight", 1.0))
+                if t.name != k:
+                    raise ValueError(f"Reward.terms[{k!r}]: the key must equal the term's name {t.name!r}")
+                named[t] = w
+            terms = named
         names = [t.name for t in terms]
         if len(set(names)) != len(names):
             raise ValueError(f"reward term names must be unique: {names}")
@@ -102,6 +115,11 @@ class Reward:
 
     def __call__(self, rec: TurnRecord, ep: Any) -> dict[str, float]:
         return {t.name: t(rec, ep) for t in self.terms}
+
+    def config_kwargs(self) -> dict:
+        """The config form (crypsis.config.dump)."""
+
+        return {"terms": {t.name: {"term": t, "weight": w} for t, w in self.terms.items()}}
 
     def total(self, values: dict[str, float]) -> float:
         return float(sum(w * values.get(t.name, 0.0) for t, w in self.terms.items()))

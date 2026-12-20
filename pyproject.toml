@@ -13,8 +13,12 @@ dependencies = [
   "numpy>=1.26,<3",
   "pydantic>=2.7,<3.0.0",
   "pyyaml>=6.0.2,<7.0.0",
+  "omegaconf>=2.3,<3",
   "typer>=0.12.0",
 ]
+
+[project.scripts]
+crypsis = "crypsis.cli:main"
 
 [project.optional-dependencies]
 ml = [
@@ -54,7 +58,7 @@ analysis = [
 ]
 vllm = ["vllm>=0.10"]
 fasttext = ["fasttext>=0.9.3"]
-trl = ["trl>=0.20"]
+trl = ["trl>=1.20,<2"]  # rollout_func API (crypsis.trainers); tested with 1.20.0
 verl = ["verl>=0.5"]
 dev = [
   "pytest>=8.1.1",

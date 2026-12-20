@@ -1,0 +1,11 @@
+# k03fx: the static defender (research TICA_STATIC_DEFENDER): every concept starts on the base panel and nothing
+# refits. The panel anchors follow the panel.
+base: k03q.yaml
+run: {name: k03fx-4b}
+env:
+  adversary:
+    initial: {type: BasePanel, kinds: [linear]}
+    refit: []
+objective:
+  targets:
+    anchors: {panel: "${env.adversary.initial}"}

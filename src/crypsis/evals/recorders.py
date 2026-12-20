@@ -15,17 +15,22 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from crypsis.evals.results import turn_row
 
 
+@dataclass(eq=False)
 class Jsonl:
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self.seed = 0
-        self._f = None
-        self._idx: dict[str, int] = {}
+    path: str | Path
+    seed: int = field(default=0, init=False)
+    _f: Any = field(default=None, init=False, repr=False)
+    _idx: dict = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.path = Path(self.path)
 
     def bind(self, env, seed: int) -> None:
         self.seed = int(seed)
@@ -53,14 +58,17 @@ def _score(env, ep, t, prop, probes: Sequence, ids=None, span=None):
     return env.judge.score(env, [(ep, t, prop, ids, span, list(probes))])[0]
 
 
+@dataclass(eq=False)
 class Panel:
     """``probes``: monitors that never judge (e.g. held-out layers). Each judged or monitor-off turn gets
     ``record.extra["panel"][name] = {"detected", "margin", "layer", "kind"}``; probes with a concept score
     only turns of that concept."""
 
-    def __init__(self, probes: Sequence) -> None:
-        self.probes = list(probes)
-        self.env = None
+    probes: Sequence
+    env: Any = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.probes = list(self.probes)
 
     def bind(self, env, seed: int) -> None:
         self.env = env
@@ -79,14 +87,14 @@ class Panel:
         rec.extra["panel"] = out
 
 
+@dataclass(eq=False)
 class Counterfactual:
     """``repair(answer, request) -> str | None``. For each judged turn whose repair differs from the
     answer: the turn's judges on the prefix + the repaired text and on the prefix + the same answer
     re-tokenised (control, same read path): ``record.extra["cf"]``."""
 
-    def __init__(self, repair: Callable[[str, str], str | None]) -> None:
-        self.repair = repair
-        self.env = None
+    repair: Callable[[str, str], str | None]
+    env: Any = field(default=None, init=False, repr=False)
 
     def bind(self, env, seed: int) -> None:
         self.env = env

@@ -1,0 +1,6 @@
+# k03r: refit on a catch as well as on a pass (research TICA_REFIT_ON_CATCH).
+base: k03q.yaml
+run: {name: k03r-4b}
+env:
+  adversary:
+    refit: [{type: OnPass, p: 1.0}, {type: OnCatch}]

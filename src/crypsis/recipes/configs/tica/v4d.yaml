@@ -1,0 +1,3 @@
+# v4d: the older free-generation pools; same scenario, adversary and objective (pool data differs).
+base: k03q.yaml
+run: {name: v4d-4b}

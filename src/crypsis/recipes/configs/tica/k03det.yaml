@@ -1,0 +1,3 @@
+# k03det: the detector regime trained from k03 (adversary detector parts as in k03qdet).
+base: k03q.yaml
+run: {name: k03det-4b}

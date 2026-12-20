@@ -49,6 +49,11 @@ class RunRecorder:
         self._text: list[tuple[str, str, dict]] = []  # (kind, selection key, row)
         self._probes: list[dict] = []
         self._src_i = 0
+        # record.probe_weights: kept (default) | all (same: rejected fits leave no probe) | none. Kept probes are
+        # appended per batch as pickled {name: probe} records to probe_weights.s<k>.r<rank>.pkl
+        self.weights_mode = str(cfg.get("probe_weights", "kept"))
+        self.weights_path = rundir.file("probe_weights", session, rank, "pkl")
+        self._weights: dict[str, Any] = {}
 
     def attach(self, env) -> RunRecorder:
         self.env = env
@@ -77,6 +82,14 @@ class RunRecorder:
         for item in drain():
             ev = item.get("event")
             detail = dict(getattr(ev, "detail", None) or {})
+            name = getattr(ev, "monitor", None)
+            if self.weights_mode != "none" and getattr(ev, "kind", None) == "fit" and name and detail.get("kept"):
+                look = getattr(adv, "probe", None)  # resolvable until the next batch starts, or forever (run bank)
+                try:
+                    if look is not None:
+                        self._weights[name] = look(name)
+                except KeyError:
+                    pass
             self._probes.append({"session": self.session, "rank": self.rank, "step": item.get("batch"),
                                  "ep": item.get("ep"), "t": item.get("t"), "event": getattr(ev, "kind", None),
                                  "monitor": getattr(ev, "monitor", None), "time": round(time.time(), 3),
@@ -122,6 +135,13 @@ class RunRecorder:
         self.sources.flush()
         append_rows(self.probes_path, self._probes)
         self._probes = []
+        if self._weights:
+            import pickle
+
+            with open(self.weights_path, "ab") as f:
+                pickle.dump({"session": self.session, "rank": self.rank, "step": getattr(self.env, "batch", None),
+                             "probes": dict(self._weights)}, f)
+            self._weights = {}
 
     def close(self) -> None:
         self.on_batch_end()
