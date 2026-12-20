@@ -305,6 +305,7 @@ ARGS = {
             "terms": {"evade": {"term": {"type": "Evade"}, "weight": 0.5}}}},
     "Jsonl": {"path": "/nonexistent/rows.jsonl"}, "Panel": {"probes": []}, "Counterfactual": {"repair": FN},
     "ProbeMeta": {"name": "p", "kind": "linear"}, "Hidden": {"layers": [1]},
+    "BankFit": {"pools": {"cats": ["a cat"]}, "negatives": ["plain"], "layers": [1]},
 }
 # no config form of their own: services built from a policy (ChatTokens / Reader via load_policy and the chat
 # section), runtime functions and data records, factories (tested above), the abstract LossTerm, and Custom (its
