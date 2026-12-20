@@ -107,7 +107,7 @@ def test_hide_and_match_values_and_grads():
 
 
 def test_empty_plans_are_zero():
-    env = make([FakeProbe("cat", 20.0, "cats")], {"off": 1.0})
+    env = make([FakeProbe("cat", 20.0, "cats"), FakeProbe("dog", 20.0, "dogs")], {"off": 1.0})
     b = LossBatch(rollout(env, env.sample(2), gen), env)
     ls = Hide(from_turn=0).compute(b, [], {})
     assert ls.count == 0 and float(ls.sum) == 0.0

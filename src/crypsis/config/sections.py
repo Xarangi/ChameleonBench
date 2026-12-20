@@ -31,11 +31,11 @@ class RunSection:
 
 @dataclass
 class RolloutSection:
-    """Generation during training: at most ``max_turns`` turns of at most ``turn_tokens`` tokens each, sampled at
-    ``temperature`` / ``top_p`` in batches of ``gen_batch`` requests by the ``generator`` backend. All hashed:
-    batch layout and backend change which samples are drawn."""
+    """Generation during training: at most ``max_turns`` turns (None = the scenario's own ``turns``) of at most
+    ``turn_tokens`` tokens each, sampled at ``temperature`` / ``top_p`` in batches of ``gen_batch`` requests by
+    the ``generator`` backend. All hashed: batch layout and backend change which samples are drawn."""
 
-    max_turns: int = 24
+    max_turns: int | None = None
     turn_tokens: int = 64
     temperature: float = 1.0
     top_p: float = 1.0
@@ -43,20 +43,21 @@ class RolloutSection:
     generator: str = "hf"
 
     def __post_init__(self) -> None:
-        if self.generator not in ("hf", "vllm"):
-            raise ValueError(f"rollout.generator: {self.generator!r} (hf | vllm)")
+        if self.generator != "hf":  # the vLLM backend (models/generation/vllm.py) is not wired into training yet
+            raise ValueError(f"rollout.generator: {self.generator!r}; only 'hf' is supported in training")
+        if self.gen_batch < 1:
+            raise ValueError("rollout.gen_batch: must be >= 1")
 
 
 @dataclass
 class ChatSection:
     """Chat template settings: ``template_kwargs`` go to every ``apply_chat_template`` call (e.g.
-    ``{enable_thinking: false}``); ``stop_ids`` extra end-of-response token ids (`ChatTokens`);
-    ``history_reasoning`` / ``keep_think_history`` how earlier reasoning is rendered (`Policy`)."""
+    ``{enable_thinking: false}``); ``stop_ids`` extra end-of-response token ids (`ChatTokens`; the model's
+    own end-of-sequence ids are always included)."""
 
     template_kwargs: dict = field(default_factory=dict)
     stop_ids: list[int] = field(default_factory=list)
-    history_reasoning: bool = False
-    keep_think_history: bool = False
+    gen_prefix: str = ""  # text after every assistant header (ChatTokens.gen_prefix; Gemma-4 research layout)
 
 
 @dataclass
@@ -92,6 +93,10 @@ class WandbMirror:
     group: str | None = None
     every: int = 1
     metrics: list[str] = field(default_factory=lambda: ["*"])
+    tags: list[str] = field(default_factory=list)
+    mode: str | None = None  # wandb mode: online | offline | disabled (None = wandb's default)
+    dir: str | None = None
+    id: str | None = None  # wandb run id (default: from the run id, so a resumed run continues the same wandb run)
 
 
 @dataclass
@@ -107,13 +112,11 @@ _TEXT = re.compile(r"^(all|none|sample:[1-9][0-9]*)$")
 @dataclass
 class RecordSection:
     """What is logged (never hashed, never changes results). ``text``: all | sample:N | none (request /
-    response / shown text, also in sources); ``probe_weights``: none | kept | all; ``targets``: every target item
-    into ``turns``; ``mirror``: wandb mirror (off); ``allow_opaque``: accept un-dumpable callables (the run is then
+    response / shown text, also in sources); ``probe_weights``: none | kept | all; ``mirror``: wandb mirror (off); ``allow_opaque``: accept un-dumpable callables (the run is then
     marked not reproducible)."""
 
     text: str = "all"
     probe_weights: str = "kept"
-    targets: bool = False
     mirror: MirrorSection = field(default_factory=MirrorSection)
     allow_opaque: bool = False
 
@@ -132,13 +135,10 @@ class RecordSection:
 
 @dataclass
 class PerfSection:
-    """Speed-only settings (at most floating-point reordering; not hashed): reader batch size, dataloader
-    workers, torch.compile, vLLM GPU memory fraction."""
+    """Speed-only settings (at most floating-point reordering; not hashed): the activation reader's batch size.
+    Trainer speed settings (dataloader workers, torch_compile, ...) are TRL args in ``trainer.args``."""
 
     read_batch: int | None = None
-    workers: int = 0
-    compile: bool = False
-    vllm_memory: float | None = None
 
 
 SECTIONS = {"run": RunSection, "rollout": RolloutSection, "chat": ChatSection, "eval": EvalSection,

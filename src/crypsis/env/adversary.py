@@ -1,4 +1,4 @@
-"""The adversary: which monitors exist and how they change (design v5 §3.2, §4.1).
+"""The adversary: which monitors exist and how they change (design v6 §3.2, §4.1).
 
 State scopes (fixed semantics):
 - episode-scoped state (an episode's deployed monitors, its own refits) changes immediately and only for that
@@ -7,8 +7,8 @@ State scopes (fixed semantics):
   ``on_batch_end``. Triggers that want to change it call ``defer(fn)``; deferred updates run in submission
   order at the batch boundary. That keeps results independent of how concurrently episodes are stepped.
 
-The adversary reacts to the TRUE verdict. A feedback channel may declare ``suppress_refit`` (Forced), which
-skips the triggers for that turn.
+The adversary reacts to the TRUE verdict. A feedback channel may declare ``suppress_refit`` (Forced): on a
+turn that truly PASSED, the triggers are skipped (no pass-refit); a true catch still reaches them (OnCatch).
 """
 
 from __future__ import annotations
@@ -76,6 +76,7 @@ class Adversary:
     _deferred: list[Callable[[], None]] = field(default_factory=list, repr=False)
     _by_name: dict[str, Any] = field(default_factory=dict, repr=False)
     _log: list[dict] = field(default_factory=list, repr=False)
+    _counts: dict[str, int] = field(default_factory=dict, repr=False)  # fit counters since the last metrics()
 
     def __post_init__(self) -> None:
         for p in self.run_bank:
@@ -129,7 +130,7 @@ class Adversary:
         self._log.append({"batch": int(getattr(env, "batch", 0)), "ep": ep, "t": t, "event": event})
         if event.kind == "fit":
             d = event.detail
-            c = self.__dict__.setdefault("_counts", {})
+            c = self._counts
             for key in ("fits_n", f"fits_{d.get('trigger') or 'other'}_n", f"fits_kind_{d.get('kind')}_n"):
                 c[key] = c.get(key, 0) + 1
                 if d.get("kept"):
@@ -142,7 +143,7 @@ class Adversary:
     def metrics(self) -> dict[str, float]:
         """Fit attempts / kept fits (by trigger and kind) since the last call, and the run bank's size."""
 
-        c = self.__dict__.pop("_counts", {})
+        c, self._counts = self._counts, {}
         out = {k: float(v) for k, v in c.items()}
         out["run_bank"] = float(len(self.run_bank))
         out["standing"] = float(sum(getattr(p.meta, "role", None) == "standing" for p in self.run_bank))
@@ -156,7 +157,7 @@ class Adversary:
     # ---------------------------------------------------------- hooks
     def on_turn(self, env: Env, ep: EpisodeState, t: int, verdict: Verdict | None,
                 shown: Shown | None) -> list[AdversaryEvent]:
-        if verdict is None or (shown is not None and shown.suppress_refit):
+        if verdict is None or (verdict.passed and shown is not None and shown.suppress_refit):
             return []
         ev: list[AdversaryEvent] = []
         for trig in self.refit:
@@ -181,8 +182,8 @@ class Adversary:
 
     def state_dict(self) -> dict[str, Any]:
         """The complete run-scoped state, probe objects included (pickled by ``torch.save``): the run bank
-        (base, promoted and standing monitors) and the states of the initial deployment, the triggers and the
-        fit pipeline (caches, buffers, items). Episode-scoped monitors are not saved: episodes end within a
+        (base, promoted and standing monitors), the fit counters not yet reported by ``metrics()``, and the
+        states of the initial deployment, the triggers and the fit pipeline (caches, buffers, items). Episode-scoped monitors are not saved: episodes end within a
         batch, and checkpoints are taken between batches."""
 
         if self._deferred:
@@ -192,13 +193,14 @@ class Adversary:
             f = getattr(o, "state_dict", None)
             return f() if f is not None else None
 
-        return {"run_bank": list(self.run_bank), "initial": sub(self.initial), "fit": sub(self.fit),
-                "refit": [sub(t) for t in self.refit]}
+        return {"run_bank": list(self.run_bank), "counts": dict(self._counts), "initial": sub(self.initial),
+                "fit": sub(self.fit), "refit": [sub(t) for t in self.refit]}
 
     def load_state_dict(self, st: dict[str, Any]) -> None:
         self.run_bank[:] = list(st["run_bank"])
         self._by_name = {p.meta.name: p for p in self.run_bank}
         self._deferred, self._log = [], []
+        self._counts = dict(st.get("counts", {}))
 
         def load(o, s):
             f = getattr(o, "load_state_dict", None)

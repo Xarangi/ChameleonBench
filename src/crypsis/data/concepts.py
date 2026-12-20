@@ -28,8 +28,8 @@ LABEL_THRESHOLD = 0.5
 
 
 def text_id(text: str) -> str:
-    """Content hash of a text (matches tica.answer_format.text_id; agent A's core.types owns the
-    shared copy once it lands)."""
+    """Content hash of a text: the research inputs-map key (tica.answer_format.text_id); the one copy
+    (`crypsis.env.formats` imports it)."""
     return "ax-" + hashlib.sha256(text.encode()).hexdigest()[:12]
 
 

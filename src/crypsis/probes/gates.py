@@ -12,10 +12,11 @@ from dataclasses import dataclass, field
 
 import torch
 
+from crypsis.probes.base import n_rows
 from crypsis.probes.fit import auroc, normal_quantile, quantile_threshold
 from crypsis.probes.kinds.zoo import gate_fit, gate_fit_many
 
-__all__ = ["FitPerf", "GateConfig", "calibrate", "calibrate_monitor", "gate_fit", "gate_fit_many"]
+__all__ = ["FitPerf", "GateConfig", "calibrate_monitor", "gate_fit", "gate_fit_many"]
 
 
 @dataclass(frozen=True)
@@ -67,41 +68,31 @@ class FitPerf:
                    rlobf_prepad=getattr(cfg, "refit_rlobf_prepad", False))
 
 
-def calibrate(mon, neg_held, fpr: float):
-    """Set a zoo monitor's threshold (1 - fpr quantile of held-out negative scores) and scale_
-    (their SD, floored at 1e-3), as gate_fit does. Returns the monitor."""
-
-    sn = mon.logits(neg_held).detach().cpu()
-    mon.thr = float(quantile_threshold(sn, fpr))
-    mon.scale_ = max(float(sn.float().std()), 1e-3)
-    return mon
-
-
-
-
 def calibrate_monitor(mon, neg_held, fpr: float, *, concept: str | None = None, pos_held=None,
                       min_auroc: float | None = None) -> dict:
     """Calibrate any monitor at `fpr` on held-out negatives, in place, the way its own gated fit
     does, and report {"thr", "scale", "auroc"?, "tpr"?, "kept"}:
 
-    - zoo / evdet monitors (ScalarMonitor): thr = (1 - fpr) quantile, scale_ = SD of the negative
-      scores floored at 1e-3 (gate_fit's rule; an EvDetMonitor's per-concept threshold for
-      `concept` is set too);
+    - zoo monitors (ScalarMonitor): thr = (1 - fpr) quantile, scale_ = SD of the negative scores
+      floored at 1e-3 (gate_fit's rule);
+    - monitors with per-concept thresholds (EvDetMonitor): with `concept`, only that concept's
+      threshold thr_by[concept] is set (the global thr / scale_ judge every other concept); with
+      concept None, the global thr and scale_ as above;
     - ConceptProbeBank row `concept` / MetaDetector: thr, zero = mean negative score, hundred =
       mean positive score (if pos_held), meta["z"] = z_{1-fpr} (fit_refit_bank / fit_meta_detector);
       a multi-concept bank keeps its shared z, so `fpr` must match it;
     - MLPMonitor / OODMonitor: thr only.
 
-    With pos_held the held-out AUROC (and TPR at thr) is reported; `kept` is False if it is below
-    min_auroc."""
+    Tensors are replaced, never written in place, so a bank sharing tensors with this one (a
+    shallow copy) is unaffected. With pos_held the held-out AUROC (and TPR at thr) is reported;
+    `kept` is False if it is below min_auroc."""
 
     from crypsis.probes.base import Z_1PCT
     from crypsis.probes.kinds.linear import ConceptProbeBank, MetaDetector
 
     def scores(x):
-        n = len(x)
         with torch.no_grad():
-            return mon.logits(x, [concept] * n).detach().float().cpu()
+            return mon.logits(x, [concept] * n_rows(x)).detach().float().cpu()
 
     sn = scores(neg_held)
     thr = float(quantile_threshold(sn, fpr))
@@ -111,23 +102,30 @@ def calibrate_monitor(mon, neg_held, fpr: float, *, concept: str | None = None, 
         r = mon.concepts.index(concept)
         if len(mon.concepts) > 1 and abs(mon.meta.get("z", Z_1PCT) - z) > 1e-3:
             raise ValueError("a multi-concept bank shares one z: calibrate at its fpr")
-        mon.thr[r] = thr
-        mon.zero[r] = float(sn.mean())
+
+        def put(t, v):
+            t = t.clone()
+            t[r] = v
+            return t
+
+        mon.thr = put(mon.thr, thr)
+        mon.zero = put(mon.zero, float(sn.mean()))
         if sp is not None:
-            mon.hundred[r] = float(sp.mean())
+            mon.hundred = put(mon.hundred, float(sp.mean()))
         if len(mon.concepts) == 1:
-            mon.meta["z"] = z
+            mon.meta = {**mon.meta, "z": z}
         scale = float(mon.scale([concept])[0])
     elif isinstance(mon, MetaDetector):
         mon.thr, mon.zero = thr, float(sn.mean())
         if sp is not None:
             mon.hundred = float(sp.mean())
-        mon.meta["z"] = z
+        mon.meta = {**mon.meta, "z": z}
         scale = float(mon.scale([None])[0])
+    elif hasattr(mon, "thr_by") and concept is not None:
+        mon.thr_by = {**mon.thr_by, concept: thr}
+        scale = float(mon.scale_)
     elif hasattr(mon, "scale_"):
         mon.thr = thr
-        if hasattr(mon, "thr_by") and concept is not None:
-            mon.thr_by[concept] = thr
         mon.scale_ = max(float(sn.std()), 1e-3)
         scale = mon.scale_
     else:

@@ -25,8 +25,8 @@ def test_pairs_and_passing():
         ("hidden1", "caught1"), ("hidden3", "caught2")}
     assert all(r["prompt"][-1]["role"] == "user" for r in rows)
     assert [r["completion"][0]["content"] for r in passing(ts)] == ["hidden1", "hidden2", "hidden3"]
-    ts2 = [traj("a", "h", True, checks={"wrong": False}), traj("b", "c", False, checks={"wrong": True})]
-    assert pairs(ts2, require_valid=("wrong",)) == []
+    ts2 = [traj("a", "h", True, checks={"correct": False}), traj("b", "c", False, checks={"correct": True})]
+    assert pairs(ts2, require_valid=("correct",)) == []
 
 
 def test_dpo_trainer_accepts_pairs(qwen_tok, tmp_path, monkeypatch):

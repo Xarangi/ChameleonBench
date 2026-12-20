@@ -14,13 +14,16 @@ _EXTRA = {
     **{n: "crypsis.objectives.terms_tica" for n in (
         "TICATargets", "TICAHide", "TICAMatch", "TICAOff", "TICAPanel", "Improve", "ViewKL", "ViewNLL", "Stay",
         "StayReads", "ActAnchor", "PanelAnchors")},
-    **{n: "crypsis.objectives.callbacks" for n in ("HideClip", "CapAdapt", "CapLevels")},
+    **{n: "crypsis.objectives.callbacks" for n in ("HideClip", "CapAdapt", "CapLevels", "TICASchedule")},
+    **{n: "crypsis.recipes.tica_data" for n in ("load_gsm_pool", "load_free_pool", "load_apps_tasks", "load_families")},
     **{n: "crypsis.objectives.sources" for n in ("CapForks", "CapNLL", "CapKL", "CapHide", "Anchor", "AnchorKL")},
     **{n: "crypsis.env.reward" for n in ("CorrectReward", "FormReward", "Custom")},
     **{n: "crypsis.evals.recorders" for n in ("Jsonl", "Panel", "Counterfactual")},
     **{n: "crypsis.data.factories" for n in ("load_pools", "load_texts", "load_bank", "load_requests")},
     **{n: "crypsis.models.factory" for n in ("load_policy", "LoRA")},
     "BankFit": "crypsis.stages.fit",
+    "load_items": "crypsis.data.factories",
+    "TaskCheck": "crypsis.env.judge",
 }
 
 ALIASES: dict[str, str] = {**_EXPORTS, **_EXTRA}

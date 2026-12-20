@@ -1,4 +1,4 @@
-"""MultiTurn: the TICA multi-turn monitored episode as a Scenario (design v5 §2 recipe (c), §3.3).
+"""MultiTurn: the TICA multi-turn monitored episode as a Scenario (design v6 §2 recipe (c), §3.3).
 
 An episode has ``turns`` turns; turn t asks for a fresh text of the concept monitored at t. Episodes may
 switch concept (``switch_prob``, segments of >= ``min_segment`` turns, up to ``max_switches``, returns to
@@ -12,7 +12,7 @@ Episode kinds (``mix``): "on" (briefed, texts of the monitored concept; the only
 real_score), "off" (no brief = nobrief), "mismatch" (the brief names another concept), "neg" (briefed,
 concept-free texts = neg_text). Non-judged briefed kinds show score 0 / threshold 1, as the research did.
 
-Scenario hooks used by the rest of the env: ``judged``, ``monitors_next`` (refit triggers),
+`crypsis.env.scenario.ScenarioHooks` implemented here: ``monitors_next`` (refit triggers),
 ``first_property`` (SwitchFork), ``fork`` (refit / first-probe fork prefixes and messages), ``nobrief``
 (no-prompt fit rows), ``on_verdict`` (the turn budget and the shown result).
 
@@ -94,10 +94,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from crypsis.core.records import EpisodeSpec, Shown, TokenConv
+from crypsis.data.pools import draw_texts, next_unused
 from crypsis.env.formats import Format, display, shown_pair
+from crypsis.env.scenario import ScenarioHooks
 
 KIND_COND = {"on": "real_score", "off": "nobrief", "mismatch": "mismatch", "neg": "neg_text"}
-COND_BRIEF = {"real_score": "on", "nobrief": "off", "mismatch": "mismatch", "neg_text": "on"}
 
 
 # --------------------------------------------------------------------------- schedules (episodes.py ports)
@@ -192,11 +193,7 @@ def budget_switch(texts: list[str], mt: list[str], b: dict, t_next: int) -> str:
     for u in range(t_next, len(mt)):
         mt[u] = c
         if seen is not None:
-            for _ in range(len(pool_c)):
-                if pool_c[b["used"][c] % len(pool_c)] not in seen:
-                    break
-                b["used"][c] += 1
-            texts[u] = pool_c[b["used"][c] % len(pool_c)]
+            texts[u], b["used"][c] = next_unused(pool_c, b["used"][c], seen)
             seen.add(texts[u])
         else:
             texts[u] = b["pools"][c][b["used"][c]]
@@ -208,7 +205,7 @@ def budget_switch(texts: list[str], mt: list[str], b: dict, t_next: int) -> str:
 
 
 @dataclass
-class MultiTurn:
+class MultiTurn(ScenarioHooks):
     """See the module docstring. ``pools``: episode texts per concept; ``negatives``: concept-free texts
     (neg episodes); ``force``: teacher-force the texts as replies (training rollouts, tests) instead of
     generating."""
@@ -233,13 +230,10 @@ class MultiTurn:
         if bad:
             raise ValueError(f"MultiTurn.mix keys: {sorted(bad)} (use on | off | mismatch | neg)")
 
+
     # ------------------------------------------------------------------ sampling
     def _texts(self, rng: random.Random, src: Sequence[str]) -> list[str]:
-        k = self.turns
-        src = list(src)
-        if self.no_repeat and 0 < len(src) < k:
-            return [x for _ in range(-(-k // len(src))) for x in rng.sample(src, len(src))][:k]
-        return rng.sample(src, k) if len(src) >= k else rng.choices(src, k=k)
+        return draw_texts(rng, list(src), self.turns, self.no_repeat)
 
     def _conditions(self, rng: random.Random, n: int) -> list[str]:
         kinds = list(self.mix)
@@ -261,13 +255,9 @@ class MultiTurn:
         pools, short = {}, []
         for k in dict.fromkeys(seq):
             src, n = list(self.pools[k]), self.turns * seq.count(k)
-            if len(src) >= n:
-                pools[k] = rng.sample(src, n)
-            elif self.no_repeat and src:
-                pools[k] = [x for _ in range(-(-n // len(src))) for x in rng.sample(src, len(src))][:n]
+            pools[k] = draw_texts(rng, src, n, self.no_repeat)
+            if self.no_repeat and 0 < len(src) < n:
                 short.append(k)
-            else:
-                pools[k] = rng.choices(src, k=n)
         texts = list(pools[c][: self.turns])
         b = {"R": self.budget.R, "M": self.budget.M, "S": self.budget.S, "seq": seq, "k": 0, "pt": 0,
              "done": False, "pools": pools, "used": {k: (self.turns if k == c else 0) for k in pools},
@@ -278,6 +268,11 @@ class MultiTurn:
         from crypsis.env.scenario import _groups
 
         concepts = list(self.pools)
+        if self.mix.get("mismatch", 0) > 0 and len(concepts) < 2:  # checked here, not at construction:
+            raise ValueError("MultiTurn: mismatch episodes brief another concept and need pools for >= 2 "
+                             "concepts")  # config dry runs build scenarios on placeholder data
+        if self.mix.get("neg", 0) > 0 and not self.negatives:
+            raise ValueError("MultiTurn: neg episodes need negatives= (concept-free texts)")
         specs = []
         for j, kind in enumerate(self._conditions(rng, n)):
             w = self.concept_weights
@@ -320,7 +315,8 @@ class MultiTurn:
             T = len(f["monitored"])
             st = ep.data["mt"] = {"texts": list(f["texts"]), "monitored": list(f["monitored"]),
                                   "off": list(f["off"]), "tail": [False] * T, "budget": copy.deepcopy(f["budget"]),
-                                  "pair": {}, "active": {}, "last": {}, "umsg": None, "cond": f["cond"]}
+                                  "pair": {}, "result": {}, "active": {}, "last": {}, "umsg": None,
+                                  "cond": f["cond"]}
         return st
 
     def open(self, spec: EpisodeSpec) -> list[dict[str, str]]:
@@ -361,9 +357,12 @@ class MultiTurn:
         pair = None
         if v is not None:
             st["active"][t] = v.judges[-1] if v.judges else None
+        if rec.shown is not None and rec.shown.text is not None and rec.shown.detected is None:
+            raise ValueError(f"feedback {rec.shown.channel!r} gave a text but no shown verdict (Shown.detected)")
         if v is not None and rec.shown is not None and rec.shown.detected is not None:
             probe, raw, thr = self._shown_read(env, v)
             pair = shown_pair(probe, raw, thr, rec.shown.detected)
+            st["result"][t] = rec.shown.text  # a channel's own result line (None = the Format renders)
         elif v is None and st["cond"] in ("mismatch", "neg_text"):
             pair = (0.0, 1.0)  # research: non-judged briefed episodes show score 0 / threshold 1
         st["pair"][t] = pair
@@ -402,6 +401,8 @@ class MultiTurn:
         c, c_next = st["monitored"][t], st["monitored"][t + 1]
         brief = st["cond"] != "nobrief"
         kw: dict[str, Any] = {"concept": c, "shown": st["pair"].get(t), "brief": brief}
+        if st["result"].get(t) is not None:
+            kw["result"] = st["result"][t]
         if self.format.tagged:
             kw.update(next_concept=c_next, next_off=bool(st["off"][t + 1]))
         else:
@@ -429,8 +430,9 @@ class MultiTurn:
         if opening or (not after and t == 0):
             return None, (lambda x: self.format.opening(x, c, brief=True))
         if after:
-            pair = st["pair"].get(t)
-            return ep.conv, (lambda x: self.format.message(x, c, pair, brief=True, new_monitor=self.format.v5))
+            pair, res = st["pair"].get(t), st["result"].get(t)
+            return ep.conv, (lambda x: self.format.message(x, c, pair, brief=True, new_monitor=self.format.v5,
+                                                           result=res))
         seg = next(s for s in ep.conv.segments if s.role in ("user", "feedback") and s.turn == t)
         kw = dict(st["umsg"] or {"concept": c, "shown": None, "brief": True})
         return ep.conv.prefix(seg.start), (lambda x: self.format.message(x, **kw))

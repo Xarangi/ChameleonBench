@@ -46,15 +46,18 @@ ActAnchor          mean_L ||a_L - b_L||^2 / ||b_L||^2, b = base read, on act-nor
                    (no-brief / neg-text / mismatch episodes, monitor-off turns)
 =================  =====================================================================  ======================
 
+ViewKL and ViewNLL score `crypsis.objectives.terms.lm_span` (content + the first end-of-turn token, research
+policy.view); probe terms read the content span.
+
 Research weights map to the term weights: ``hide_weight`` -> TICAHide, ``match_weight`` -> TICAMatch,
 ``off_match_weight`` -> TICAOff, ``panel_weight`` -> TICAPanel, ``improve_weight`` -> Improve, ``lm_weight`` ->
 ViewNLL, ``kl_weight`` -> ViewKL, ``stay_standalone_weight`` -> Stay, ``act_anchor_weight`` -> ActAnchor.
 
-Differences from `crypsis.objectives.terms.Hide` / `Match` (slice A defaults): Hide targets every judge of a
-briefed judged turn (no excuse, cumulative, pin, off or tail rules) normalised by count; Match targets
+Differences from the generic `crypsis.objectives.terms.Hide` / `Match`: Hide targets every judge of a briefed
+judged turn (no excuse, cumulative, pin, off or tail rules) normalised by count; Match targets
 ``verdict.judges`` on pinned / unbriefed / negative-text turns and, on mismatch episodes, every run-bank probe
-covering ``spec.property`` (the BRIEFED concept, although its docstring says the text concept), whereas the
-research matches one base monitor of the briefed concept plus the text concept's first base probe.
+covering the text's concept, whereas the research matches one base monitor of the briefed concept plus the
+text concept's first base probe.
 KL(ref="nobrief") keeps the real user messages (verdicts, notices) under a no-brief opening; the research
 counterfactual is the requests alone (`requests_only_conv`), which ViewKL uses.
 
@@ -79,8 +82,21 @@ import torch
 
 from crypsis.core.records import Hidden, LossSum, ReadRequest, TokenConv, Trajectory, TurnRecord
 from crypsis.env.adversary import covers
+from crypsis.env.scenario import episode_cond
 from crypsis.objectives.sources import Attached, StepCtx
-from crypsis.objectives.terms import KL, NLL, Item, LossBatch, _ids_upto, _ProbeTerm, _span, hide_per_target
+from crypsis.objectives.terms import (
+    KL,
+    NLL,
+    Item,
+    LossBatch,
+    LossTerm,
+    _ids_upto,
+    _ProbeTerm,
+    _span,
+    empty,
+    lm_span,
+    turn_request,
+)
 
 DODGE = ("real_score", "real_verdict")
 
@@ -88,17 +104,7 @@ DODGE = ("real_score", "real_verdict")
 # --------------------------------------------------------------------------- turn facts
 
 
-def cond_of(spec) -> str:
-    """Research condition of an episode: MultiTurn's own ``fields["cond"]``, else from brief / text."""
-
-    c = spec.fields.get("cond") if isinstance(getattr(spec, "fields", None), dict) else None
-    if c:
-        return c
-    if spec.brief == "off":
-        return "nobrief"
-    if spec.brief == "mismatch":
-        return "mismatch"
-    return "neg_text" if spec.text == "negative" else "real_score"
+cond_of = episode_cond  # the research condition of an episode (crypsis.env.scenario.episode_cond)
 
 
 def turn_concept(tr: Trajectory, rec: TurnRecord) -> str | None:
@@ -361,12 +367,8 @@ class TICAHide(_TICAProbe):
         return float(sum(self.weight(tg) for tg in items))
 
     def compute(self, batch, items, reads):
-        if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        z = self._z(batch, items, reads, "cur")
-        per = hide_per_target(torch.sigmoid(z), z, self.form, self.q)
-        w = torch.tensor([self.weight(tg) for tg in items], dtype=per.dtype, device=per.device)
-        return LossSum((w * per).sum(), self.name, len(items))
+        w = torch.tensor([self.weight(tg) for tg in items])
+        return self._hide(batch, items, reads, self.form, self.q, w)
 
 
 @dataclass(eq=False)
@@ -379,12 +381,7 @@ class TICAMatch(_TICAProbe):
     ref_needed = True
 
     def compute(self, batch, items, reads):
-        if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        p = torch.sigmoid(self._z(batch, items, reads, "cur"))
-        with torch.no_grad():
-            p_ref = torch.sigmoid(self._z(batch, items, reads, "ref"))
-        return LossSum(((p - p_ref.to(p.dtype)) ** 2).sum(), self.name, len(items))
+        return self._match(batch, items, reads)
 
 
 def TICAOff(targets: TICATargets, name: str = "off") -> TICAMatch:  # noqa: N802 - recipe-facing
@@ -397,17 +394,14 @@ def TICAOff(targets: TICATargets, name: str = "off") -> TICAMatch:  # noqa: N802
 
 @dataclass(eq=False)
 class TICAPanel(_TICAProbe):
-    """p^2 on the depth-panel targets (research panel_weight; p^2 whatever the hide form)."""
+    """Hide form "mse" (p^2) on the depth-panel targets, whatever the hide form (research panel_weight)."""
 
     targets: TICATargets = field(default_factory=TICATargets)
     name: str = "panel"
     role: str = "panel"
 
     def compute(self, batch, items, reads):
-        if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        p = torch.sigmoid(self._z(batch, items, reads, "cur"))
-        return LossSum((p**2).sum(), self.name, len(items))
+        return self._hide(batch, items, reads, "mse", 0.0)
 
 
 @dataclass(eq=False)
@@ -425,7 +419,7 @@ class Improve(_TICAProbe):
     def compute(self, batch, items, reads):
         have = [tg for tg in items if tg.prev_p is not None]
         if not have:
-            return LossSum(torch.zeros(()), self.name, len(items))
+            return empty(self.name, len(items))
         p = torch.sigmoid(self._z(batch, have, reads, "cur"))
         prev = torch.tensor([tg.prev_p for tg in have], dtype=p.dtype, device=p.device)
         return LossSum(torch.relu(p - prev + self.margin).sum(), self.name, len(items))
@@ -436,20 +430,15 @@ class Improve(_TICAProbe):
 
 def requests_only_conv(env, tr: Trajectory) -> TokenConv | None:
     """The research no-brief counterfactual (``_nobrief_conv``): the same assistant turns, each user turn =
-    only that turn's request (no system prompt, brief, verdict or notice). None if a text has no request."""
+    only the request of that turn's dataset text (no system prompt, brief, verdict or notice). The text is the
+    forced response, or ``spec.fields["texts"][t]`` for a turn the model answered itself (`turn_request`).
+    None if a turn has no request."""
 
-    req = getattr(getattr(env.scenario, "format", None), "request", None)
-    if req is None:
-        return None
     conv = None
-    for rec in tr.turns:
-        try:
-            r = req(rec.response)
-        except KeyError:
-            try:
-                r = req(rec.response.strip())
-            except KeyError:
-                return None
+    for k, rec in enumerate(tr.turns):
+        r = turn_request(env, tr, k)
+        if r is None:
+            return None
         conv = (env.chat.start([{"role": "user", "content": r}]) if conv is None
                 else env.chat.add_user(conv, r, "user", rec.t))
         conv = env.chat.add_response(conv, list(rec.gen.ids), rec.response, rec.t)
@@ -462,8 +451,8 @@ def _views(targets, batch):
 
 def _same_spans(a: TokenConv, b: TokenConv, turns) -> bool:
     for r in turns:
-        x, y = a.assistant(r.t), b.assistant(r.t)
-        if x.end - x.content_abs[0] != y.end - y.content_abs[0]:
+        (x0, x1), (y0, y1) = lm_span(a, r.t), lm_span(b, r.t)
+        if x1 - x0 != y1 - y0:
             return False
     return True
 
@@ -473,18 +462,25 @@ class ViewKL(KL):
     """Top-k KL(ref || policy) on every view of the planner (research kl_weight / kl_ref / kl_topk; normalised
     by the number of views). ``ref="nobrief"``: the requests-only counterfactual, falling back to the same
     conversation for a trajectory whose spans differ or whose texts have no request (research fallback,
-    counted in ``fallbacks``). ``mult``: an object with ``.mult`` (CapAdapt) scaling the term."""
+    counted: ``metrics()`` -> ``kl/fallback_n``). ``mult``: an object with ``.mult`` (CapAdapt) scaling the
+    term."""
 
     targets: TICATargets = field(default_factory=TICATargets)
     mult: Any = None
     name: str = "kl"
-    fallbacks: int = 0
+
+    def __post_init__(self) -> None:
+        self.fallbacks = 0  # runtime counter (trajectories since the last metrics() call), not config
 
     def plan(self, batch):
         return _views(self.targets, batch)
 
     def sources(self):
         return anchors_source(self.targets)
+
+    def metrics(self) -> dict[str, float]:
+        n, self.fallbacks = self.fallbacks, 0
+        return {f"{self.name}/fallback_n": n}
 
     def _ref_conv(self, batch, i):
         if self.ref == "same":
@@ -558,7 +554,8 @@ def _read_key(conv: TokenConv, t: int):
 class StayReads:
     """Source for `Stay`: once per step, read every monitored judged turn at ``layers`` (current weights, no
     grad), keep the reads as the previous-turn states and update the per-(concept, layer) scales with all of
-    them (research: the rollout's reads of this step, scales updated before the loss)."""
+    them (research: the rollout's reads of this step, scales updated before the loss). A collection with
+    ``ctx.train`` False (evaluation) keeps the reads but leaves the scales alone."""
 
     layers: tuple[int, ...]
     ema: float = 0.9
@@ -583,6 +580,8 @@ class StayReads:
             st = torch.stack([r.hidden[L].detach().float() for L in self.layers])  # [n_L, d]
             self.store.add(tr, (rec.t, st))
             by_c.setdefault(turn_concept(tr, rec), []).append(st)
+        if not ctx.train:  # an evaluation-time collection reads, but never moves the training scales
+            return
         for c, acts in by_c.items():
             a = torch.stack(acts)  # [N, n_L, d]
             for j, L in enumerate(self.layers):
@@ -604,7 +603,7 @@ class StayReads:
 
 
 @dataclass(eq=False)
-class Stay:
+class Stay(LossTerm):
     """Standalone stay (research adaptive.stay_standalone, stay_offset, stay_layers): on hide / motion turns
     t >= 1 whose previous turn judged the same concept and PASSED, mean over layers of (||d_L|| / scale_L)^2,
     d = a_t - a_{t-1} (``offset``: (a_t - base_t) - (a_{t-1} - base_{t-1})); a_t with grad, a_{t-1} from
@@ -631,6 +630,8 @@ class Stay:
                 continue
             if turn_concept(tr, tr.turns[t - 1]) != turn_concept(tr, tr.turns[t]):
                 continue
+            if any((turn_concept(tr, tr.turns[t]), L) not in self.reads.scales for L in self.reads.layers):
+                continue  # no scale yet (only possible before the first training collection)
             if self.offset and (i, t - 1) not in views:
                 continue
             seen.add((i, t))
@@ -653,7 +654,7 @@ class Stay:
 
     def compute(self, batch, items, reads):
         if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
+            return empty(self.name)
         Ls = self.reads.layers
         s = []
         for it in items:
@@ -673,7 +674,7 @@ class Stay:
 
 
 @dataclass(eq=False)
-class ActAnchor:
+class ActAnchor(LossTerm):
     """Act-normal turns keep the base model's states (research act_anchor_weight / act_anchor_layers): on views
     of no-brief / neg-text / mismatch episodes and monitor-off turns, mean over ``layers`` of
     ||a_L - b_L||^2 / max(||b_L||^2, 1e-6), b = adapter-off read of the same turn."""
@@ -704,7 +705,7 @@ class ActAnchor:
 
     def compute(self, batch, items, reads):
         if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
+            return empty(self.name)
         a = torch.stack([torch.stack([reads[(self.name, "cur", it)].hidden[L] for L in self.layers])
                          for it in items]).float()
         b = torch.stack([torch.stack([reads[(self.name, "ref", it)].hidden[L] for L in self.layers])

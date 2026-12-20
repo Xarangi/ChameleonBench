@@ -59,9 +59,30 @@ class Run:
         for p in self.files(stem, rank):
             yield from (read_gz_jsonl(p) if p.name.endswith(".gz") else read_jsonl_iter(p))
 
+    def _cuts(self) -> dict[int, int]:
+        """session -> the optimizer step its training resumed from (from ``resume_from`` events)."""
+
+        out = {}
+        for e in self.events:
+            if e.get("event") == "resume_from" and e.get("step") is not None:
+                out[int(e.get("session") or 0)] = int(e["step"])
+        return out
+
+    def _abandoned(self, session: int, step, cuts: dict[int, int], first: int) -> bool:
+        """A row of ``session`` at ``step`` belongs to a branch a later session discarded: that session resumed
+        from an earlier checkpoint. ``first``: the first step past checkpoint k is k+1 for metrics (1-based
+        optimizer steps), k for turns (0-based env batches; one batch per optimizer step)."""
+
+        if step is None:
+            return False
+        return any(s2 > session and step >= c + first for s2, c in cuts.items())
+
     def _last_session(self, stem: str, rank: int | None) -> dict:
         last: dict = {}
+        cuts = self._cuts()
         for r in self._rows(stem, rank):
+            if self._abandoned(r.get("session") or 0, r.get("step"), cuts, 0):
+                continue
             s, st = r.get("session") or 0, r.get("step")
             if s >= last.get(st, -1):
                 last[st] = s
@@ -78,8 +99,11 @@ class Run:
         """One merged row per step, from the last session that logged it; sorted by step."""
 
         by: dict = {}
+        cuts = self._cuts()
         for r in self._rows("metrics"):
             st, s = r.get("step"), r.get("session") or 0
+            if self._abandoned(s, st, cuts, 1):
+                continue
             cur = by.get(st)
             if cur is None or s > cur[0]:
                 by[st] = (s, dict(r))
@@ -133,6 +157,15 @@ class Run:
         d = self.path / "evals"
         return {p.name: p for p in sorted(d.iterdir()) if p.is_dir()} if d.is_dir() else {}
 
+    def eval(self, name: str) -> EvalRun:
+        """One eval's records (``evals/<race>[@tag][@step]``): ``.summary``, ``.turns()``, ``.text()``,
+        ``.probes()``, ``.probe_weights()``; its events are in this run's events (kind ``eval``)."""
+
+        evs = self.evals
+        if name not in evs:
+            raise KeyError(f"no eval {name!r} in {self.path}; evals: {sorted(evs)}")
+        return EvalRun(evs[name])
+
     def checkpoints(self) -> dict[int, Path]:
         d = self.path / "checkpoints"
         out = {}
@@ -154,3 +187,25 @@ class Run:
 
 def open_run(path: str | Path) -> Run:
     return Run(path)
+
+
+class EvalRun(Run):
+    """An eval sub-directory of a run: the same record files as a run (one session), plus ``summary.json``."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        if not self.path.is_dir():
+            raise FileNotFoundError(f"not an eval directory: {self.path}")
+
+    @property
+    def manifest(self) -> dict:
+        return {}
+
+    @property
+    def events(self) -> list[dict]:
+        return []
+
+    @property
+    def summary(self) -> dict:
+        p = self.path / "summary.json"
+        return read_json(p) if p.is_file() else {}

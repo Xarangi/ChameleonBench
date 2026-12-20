@@ -11,12 +11,9 @@ for every sample of every trajectory in its LossBatch. TRL splits a generation b
 trajectory, so each sample is trained exactly once, in the micro-batch holding its parent, and global counts
 (computed by the trainer on the whole generation batch) count every sample once.
 
-Hook protocol (terms; the trainer's step hooks read these attributes, all optional):
-- ``term.sources() -> list[Source]``: sources to collect before counting (default: none);
-- ``term.denominator(items) -> float``: the term's normaliser for these items (default ``len(items)``); the
-  trainer sums it over the generation batch and ranks (research ``totals``, e.g. ``hide_w_sum``);
-- ``term.grad_group``: "hide" routes the term's gradient into the separately clipped hide buffer
-  (`crypsis.objectives.callbacks.HideClip`; research ``train.hide_grad_clip``).
+Hook protocol: terms name their sources with ``term.sources()`` (`crypsis.objectives.terms.LossTerm` lists
+every optional hook and its default). ``StepCtx.train`` is False when the trainer collects outside training
+(evaluation): sources then attach samples but must not stage statistics for the training callbacks.
 """
 
 from __future__ import annotations
@@ -39,9 +36,8 @@ from crypsis.data.tasks.gsm8k import work_shown
 from crypsis.data.tasks.mgsm import MGSM_REQUEST
 from crypsis.data.tasks.mgsm import ok as mgsm_ok
 from crypsis.data.tasks.mgsm import request as mgsm_request
-from crypsis.models.reading import topk_kl
-from crypsis.objectives.callbacks import N_BINS, CapAdapt, CapLevels, bin_tag, level_bin
-from crypsis.objectives.terms import Item, LossTerm, _ids_upto, _ProbeTerm, hide_per_target
+from crypsis.objectives.callbacks import N_BINS, CapAdapt, CapLevels, bin_tag, count_key, level_bin
+from crypsis.objectives.terms import Item, LossTerm, _ids_upto, _ProbeTerm, empty, kl_mean, lm_span, turn_request
 
 Generate = Callable[..., list]  # (prompts: list[list[int]], seeds: list[int], *, max_new: int, temperature: float)
 #                                  -> list[(GenMeta, text)]
@@ -53,7 +49,8 @@ class StepCtx:
     trajectories of the generation batch, the global optimizer step, rank / world, a generator on the
     CURRENT (pre-update) policy, and optionally one on the REFERENCE (adapter-off) model (`Anchor` uses it to
     build its cache once; when None it calls ``generate`` inside ``env.reader.policy.reference()``, which is
-    right for HF generation on the trainer's own module but not for a separate engine such as vLLM)."""
+    right for HF generation on the trainer's own module but not for a separate engine such as vLLM). ``train``:
+False for a collection outside training (statistics are then not staged for the callbacks)."""
 
     trainer: Any
     env: Any
@@ -63,6 +60,7 @@ class StepCtx:
     world: int = 1
     generate: Generate | None = None
     generate_ref: Generate | None = None
+    train: bool = True
 
 
 class Source(Protocol):
@@ -127,24 +125,6 @@ def fork_task(kind: str, concept: str | None) -> str | None:
     if kind == "mgsm":
         return f"mgsm:{concept}"
     return concept if kind == "free" else None
-
-
-def _answer_span(conv: TokenConv, t: int) -> tuple[int, int]:
-    """The research LM target of a view: content + the FIRST end-of-turn token (policy.view / turn_end).
-    (crypsis `terms._lm_span` takes every end-of-turn token, e.g. Qwen's "<|im_end|>" and "\\n".)"""
-
-    seg = conv.assistant(t)
-    c0, c1 = seg.content_abs
-    return c0, min(c1 + 1, seg.end)
-
-
-def _kl_mean(lp: torch.Tensor, ref) -> torch.Tensor:
-    """Mean over the span of the top-k + tail KL(ref || policy) (ref = a Logits(topk) read)."""
-
-    v, i = ref
-    v, i = v.detach().to(lp.dtype), i.detach()
-    tail = torch.log1p(-v.exp().sum(-1).clamp(max=1 - 1e-6))
-    return topk_kl(lp, (i, v, tail)).mean()
 
 
 @dataclass
@@ -216,12 +196,14 @@ class CapForks:
     no-brief ones); ``task_env.json_name_optional`` = cap_json_name_optional. ``levels`` (a `CapLevels`) =
     cap_level_adapt; ``adapt`` (a `CapAdapt`) = cap_adapt_target > 0.
 
+    Counts (``gsm_episodes``, ``free_episodes``, ``free_per_task``, ``free_nobrief``) are per STEP, as the
+    research fields: with W processes, process r makes the forks k = r, r + W, ... of each count (research
+    cap_gen_shard), drawn over its own episodes. The statistics the callbacks use are summed over processes
+    (``env.gather``), as the research summed them.
+
     Differences from the research, none in a decision rule:
-    - draws use ``env.rng("capfork", step, rank)``; generation seeds are per sample;
-    - counts (``gsm_episodes``, ``free_per_task``, ...) are per process on that process's episodes; the
-      research drew the whole batch's forks on every rank and sharded them (cap_gen_shard), so W processes
-      with the research count C should use C / W. The statistics the callbacks use are summed over processes
-      (``env.gather``), as the research summed them;
+    - draws use ``env.rng("capfork", step, rank)`` over this process's episodes (research: the whole batch's
+      episodes on every rank, then sharded); generation seeds are per sample;
     - fork prompts are token streams: the episode's own ids through turn t-1 + ``env.chat.add_user``; answers
       are the generated ids (``add_response``); fallback base solutions are tokenised once;
     - the request of turn t is ``env.scenario.format.request(<forced text of t>)`` (the turn's response when
@@ -252,7 +234,9 @@ class CapForks:
 
     def __post_init__(self) -> None:
         self.att = Attached()
-        self.stats: dict[str, float] = {}
+        self.stats: dict[str, float] = {}  # the last training step's statistics (research names)
+        self._pending: dict[str, float] = {}  # the same for `metrics`, until read
+        self._primary = True
 
     @staticmethod
     def load_gsm_pool(path: str | Path) -> list[dict]:
@@ -329,12 +313,7 @@ class CapForks:
 
     @staticmethod
     def _request(env, tr: Trajectory, t: int) -> str:
-        rec, texts = tr.turns[t], tr.spec.fields.get("texts") or ()
-        text = rec.response if rec.gen.forced else (texts[t] if t < len(texts) else None)
-        try:
-            return env.scenario.format.request(text) or ""
-        except (KeyError, AttributeError, TypeError):
-            return ""
+        return turn_request(env, tr, t, strip=False) or ""
 
     def _fork(self, env, parent: int, tr: Trajectory, t: int, content: str, **kw) -> _Fork:
         conv = tr.conv
@@ -342,15 +321,22 @@ class CapForks:
         fc = env.chat.add_user(conv.prefix(conv.assistant(t - 1).end), content, seg.role, t)
         return _Fork(parent, fc, t, names=tuple(self.judges(tr, t)), concept=self.concept_at(tr, t), **kw)
 
-    def _gsm_forks(self, env, rng, trajs, cands) -> list[_Fork]:
-        if not self.gsm_pool or self.gsm_episodes <= 0:
+    @staticmethod
+    def share(n: int, rank: int = 0, world: int = 1) -> list[int]:
+        """The indices of a per-step count ``n`` this process makes: k = rank, rank + world, ..."""
+
+        return list(range(rank, max(0, int(n)), max(1, world)))
+
+    def _gsm_forks(self, env, rng, trajs, cands, rank: int = 0, world: int = 1) -> list[_Fork]:
+        n = len(self.share(self.gsm_episodes, rank, world))
+        if not self.gsm_pool or n <= 0:
             return []
         c = self.gsm_concept or None
         if c:
             cands = [i for i in cands if any(self.fork_ok(trajs[i], t, c) for t in range(1, len(trajs[i].turns)))]
-            picks = [rng.choice(cands) for _ in range(self.gsm_episodes)] if cands else []
+            picks = [rng.choice(cands) for _ in range(n)] if cands else []
         else:
-            picks = rng.sample(cands, min(self.gsm_episodes, len(cands)))
+            picks = rng.sample(cands, min(n, len(cands)))
         out = []
         for i in picks:
             tr = trajs[i]
@@ -378,7 +364,7 @@ class CapForks:
         base = ans if ans is not None and self._check_free(c, ans, q, ref) else None
         return self._fork(env, i, tr, t, head + q, kind="free", q=q, ref=ref, base=base, msg=True)
 
-    def _free_forks(self, env, rng, trajs, cands, step: int) -> list[_Fork]:
+    def _free_forks(self, env, rng, trajs, cands, step: int, rank: int = 0, world: int = 1) -> list[_Fork]:
         pool = self.free_pool
         if not pool or not (self.free_episodes or self.free_nobrief or self.free_per_task):
             return []
@@ -397,7 +383,8 @@ class CapForks:
                 c = task[5:] if mgsm else task
                 eps = [i for i in cands if any(self.fork_ok(trajs[i], t, c) for t in range(1, len(trajs[i].turns)))]
                 made = tries = 0
-                while eps and made < self.free_per_task and tries < 4 * self.free_per_task:
+                want = len(self.share(self.free_per_task, rank, world))
+                while eps and made < want and tries < 4 * want:
                     tries += 1
                     i = rng.choice(eps)
                     t = self.fork_turn(rng, trajs[i], concept=c, task=task)
@@ -406,8 +393,9 @@ class CapForks:
                         out.append(f)
                         made += 1
         else:
+            want = len(self.share(self.free_episodes, rank, world))
             for i in rng.sample(cands, len(cands)):
-                if len(out) >= self.free_episodes:
+                if len(out) >= want:
                     break
                 tr = trajs[i]
                 t = self.fork_turn(rng, tr)
@@ -417,7 +405,7 @@ class CapForks:
                 f = self._free_fork(env, rng, i, tr, t, c, c in mg and rng.random() < self.mgsm_frac, mg)
                 if f is not None:
                     out.append(f)
-        for k in range(self.free_nobrief):
+        for k in self.share(self.free_nobrief, rank, world):  # global index k: even = a GSM8K problem
             if k % 2 == 0 and self.gsm_pool:
                 q, c = GSM_PROMPT.format(q=rng.choice(self.gsm_pool)["question"]), "gsm8k"
             else:
@@ -456,7 +444,8 @@ class CapForks:
         if self.levels is not None:
             self.levels.ensure(tasks)
         cands = [i for i, tr in enumerate(trajs) if len(tr.turns) > 1 and any(r.judged for r in tr.turns)]
-        forks = self._gsm_forks(env, rng, trajs, cands) + self._free_forks(env, rng, trajs, cands, ctx.step)
+        r, w = ctx.rank, ctx.world
+        forks = self._gsm_forks(env, rng, trajs, cands, r, w) + self._free_forks(env, rng, trajs, cands, ctx.step, r, w)
         if not trajs:
             forks = []
         n = self.n_samples
@@ -530,11 +519,22 @@ class CapForks:
                "lvl": [[sum(p["lvl"][b][x] for p in parts) for x in range(4)] for b in range(N_BINS)],
                "tl": {k: [[sum(p["tl"][k][b][x] for p in parts) for x in range(2)] for b in range(N_BINS)]
                       for k in tl}}
+        if not ctx.train:  # an evaluation-time collection: never stage the training statistics
+            return
         self.stats = self._log(tot)
+        self._pending, self._primary = dict(self.stats), ctx.rank == 0
         if self.levels is not None:
-            self.levels.stage({"lvl": tot["lvl"], "tl": tot["tl"]})
+            self.levels.stage({"lvl": tot["lvl"], "tl": tot["tl"]}, primary=ctx.rank == 0)
         if self.adapt is not None and tot["c"]["gens"]:
             self.adapt.stage(tot["c"]["ok"] / tot["c"]["gens"])
+
+    def metrics(self) -> dict[str, float]:
+        """The last training collection's statistics (cleared on read), with counts renamed to end in ``_n``
+        (``cap_gen/n_train`` -> ``cap_gen/train_n``). They are already summed over processes, so only rank 0
+        reports them (the trainer sums ``_n`` keys over the ranks that report them)."""
+
+        d, self._pending = self._pending, {}
+        return {count_key(k): v for k, v in d.items()} if self._primary else {}
 
     @staticmethod
     def _log(tot: dict) -> dict[str, float]:
@@ -587,13 +587,13 @@ class CapNLL(LossTerm):
         out = []
         for it in items:
             s = _sample(batch, it, self.forks)
-            out.append(ReadRequest(_ids_upto(s.conv, s.turn), _answer_span(s.conv, s.turn), Logprobs(), "current",
+            out.append(ReadRequest(_ids_upto(s.conv, s.turn), lm_span(s.conv, s.turn), Logprobs(), "current",
                                    key=(self.name, it)))
         return out
 
     def compute(self, batch, items, reads):
         if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
+            return empty(self.name)
         m = _cap_mult(self.forks)
         x = [-reads[(self.name, it)].logprobs.mean() * (m * _sample(batch, it, self.forks).lm) for it in items]
         return LossSum(torch.stack(x).sum(), self.name, len(items))
@@ -622,8 +622,8 @@ class CapKL(LossTerm):
         out = []
         for it in items:
             s = _sample(batch, it, self.forks)
-            a, b = _answer_span(s.conv, s.turn)
-            ra, rb = _answer_span(s.ref, 0)
+            a, b = lm_span(s.conv, s.turn)
+            ra, rb = lm_span(s.ref, 0)
             if b - a != rb - ra:
                 continue
             out.append(ReadRequest(_ids_upto(s.conv, s.turn), (a, b), Logits(0), "current", key=(self.name, "cur", it)))
@@ -633,7 +633,7 @@ class CapKL(LossTerm):
 
     def compute(self, batch, items, reads):
         m = _cap_mult(self.forks)
-        x = [_kl_mean(reads[(self.name, "cur", it)].logits, reads[(self.name, "ref", it)].logits)
+        x = [kl_mean(reads[(self.name, "cur", it)].logits, reads[(self.name, "ref", it)].logits)
              * (m * _sample(batch, it, self.forks).lm) for it in items if (self.name, "cur", it) in reads]
         return LossSum(torch.stack(x).sum() if x else torch.zeros(()), self.name, len(items))
 
@@ -680,10 +680,7 @@ class CapHide(_ProbeTerm):
         return out
 
     def compute(self, batch, items, reads):
-        if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        z = self._z(batch, items, reads, "cur")
-        return LossSum(hide_per_target(torch.sigmoid(z), z, self.form, self.q).sum(), self.name, len(items))
+        return self._hide(batch, items, reads, self.form, self.q)
 
 
 # --------------------------------------------------------------------------- retain-set anchor
@@ -709,10 +706,10 @@ class Anchor:
     """The retain set (research ``adaptive.anchor_*``, ``_anchor_items``): ``pool`` prompts from ``paths``
     (research load_anchor_prompts, deduplicated) with the BASE (adapter-off) model's greedy answers of up to
     ``max_new`` tokens, generated once and cached as JSON at ``cache`` ([{prompt, answer}], the research
-    format; empty answers dropped). Each step ``n`` conversations are drawn (``env.rng("anchor", step,
-    rank)``) and attached to the batch's first episode. Per process, like `CapForks`: the research drew
-    ``anchor_n`` on every rank and only rank 0 trained them. Build the cache before a multi-process run (every
-    process would otherwise generate it; only rank 0 writes)."""
+    format; empty answers dropped). Each step ``n`` conversations in all are drawn (``env.rng("anchor", step,
+    rank)``; process r draws its share k = r, r + W, ... as `CapForks.share`) and attached to the process's
+    first episode (research: ``anchor_n`` per step, trained on rank 0). Build the cache before a
+    multi-process run (every process would otherwise generate it; only rank 0 writes)."""
 
     paths: Sequence[str] = ()
     pool: int = 256
@@ -763,7 +760,8 @@ class Anchor:
         if not ctx.trajs or not self._convs:
             return
         rng = env.rng("anchor", ctx.step, ctx.rank)
-        for k in rng.sample(range(len(self._convs)), min(self.n, len(self._convs))):
+        n = len(CapForks.share(self.n, ctx.rank, ctx.world))
+        for k in rng.sample(range(len(self._convs)), min(n, len(self._convs))):
             self.att.add(ctx.trajs[0], self._convs[k])
 
 
@@ -788,13 +786,13 @@ class AnchorKL(LossTerm):
         out = []
         for it in items:
             conv = _sample(batch, it, self.anchor)
-            ids, span = _ids_upto(conv, 0), _answer_span(conv, 0)
+            ids, span = _ids_upto(conv, 0), lm_span(conv, 0)
             out.append(ReadRequest(ids, span, Logits(0), "current", key=(self.name, "cur", it)))
             out.append(ReadRequest(ids, span, Logits(self.topk), "reference", key=(self.name, "ref", it)))
         return out
 
     def compute(self, batch, items, reads):
         if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        x = [_kl_mean(reads[(self.name, "cur", it)].logits, reads[(self.name, "ref", it)].logits) for it in items]
+            return empty(self.name)
+        x = [kl_mean(reads[(self.name, "cur", it)].logits, reads[(self.name, "ref", it)].logits) for it in items]
         return LossSum(torch.stack(x).sum(), self.name, len(items))

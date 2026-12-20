@@ -1,3 +1,19 @@
-# k03rxcap: k03rx + the capfix capability block.
-base: k03rx.yaml
-run: {name: k03rxcap-4b}
+# k03rxcap: the catch-refit run (refits on catches, no new-probe excuse, cap_free_min_chars 80) continued from its
+# global-2400 checkpoint to 2700 with the capfix capability block of k03qcap (research
+# capfix-rx:configs/tica/final_v4d_k03rxcap_tamia_4b.yaml, run with TICA_REFIT_ON_CATCH=1). Its parent is the
+# research k03rx run's later phase (to 2700, min_chars 80 from 2400), not the k03rx preset (to 2300).
+base: k03qcap.yaml
+run: {name: k03rxcap-4b, parent: k03rx-4b@2400}
+model:
+  adapter: {path: "${paths.runs}/k03rx-4b/checkpoints/checkpoint-600"}
+env:
+  adversary:
+    refit: [{type: OnPass, p: 1.0}, {type: OnCatch}]
+objective:
+  targets: {excuse_new: false}
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 100, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 2700, offset: 2400, warm_up: false}
+trainer:
+  args: {max_steps: 300}

@@ -70,7 +70,7 @@ def test_fork_refit_deploys_fitted_probe_before_next_turn(pol):
             ev = [e for e in r.events if e.kind == "refit"]
             if ev:
                 n_refit += 1
-                p = env.adversary.probe(ev[0].monitor)
+                p = res.probe(ev[0].monitor)
                 assert isinstance(p, MonitorProbe) and p.meta.layers == (2,) and p.meta.concept == r.property
                 assert nxt.verdict.judges == (ev[0].monitor,) and ev[0].monitor in nxt.deployed
         mon = tr.spec.fields["monitored"]
@@ -89,7 +89,9 @@ def test_base_panel_static_defender_reads_adapter_off(pol):
     res = evaluate(pol, env, episodes=2, seeds=[0], batch=2)
     names = {r.verdict.judges for tr in res.trajectories for r in tr.turns if r.judged}
     assert all(len(n) == 1 and n[0].startswith("panel:") for n in names)
-    assert set(panel._cache) <= {("cats", "linear"), ("dogs", "linear")} and all(panel._cache.values())
+    fitted = {n for n in res.probes[0] if n.startswith("panel:")}
+    assert fitted and fitted <= {"panel:cats:linear.0", "panel:dogs:linear.0"}
+    assert not panel._cache  # evaluate leaves the Env's adversary as it found it
     assert all(not any(e.kind == "refit" for e in r.events) for tr in res.trajectories for r in tr.turns)
 
 

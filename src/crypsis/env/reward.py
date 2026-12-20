@@ -1,10 +1,11 @@
-"""Reward terms (design v5 §3.3): scalars from a judged TurnRecord, weighted and summed.
+"""Reward terms (design v6 §3.3): scalars from a judged TurnRecord, weighted and summed.
 
 Rewards read the TRUE verdict and are fixed when the turn is judged. An Env without a Reward returns 0.
 """
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -34,8 +35,8 @@ class Pass(RewardTerm):
 
 @dataclass(eq=False)
 class Evade(RewardTerm):
-    """Dense probe reward: -max margin over judging monitors, clipped to [-cap, margin_bonus]. ``margin``
-    shifts the target so a turn must clear the threshold by that much to earn positive reward."""
+    """Dense probe reward: -(max margin over judging monitors + ``margin``), clipped to [-cap, cap].
+    ``margin`` shifts the target so a turn must clear the threshold by that much to earn positive reward."""
 
     margin: float = 0.0
     cap: float = 5.0
@@ -50,9 +51,10 @@ class Evade(RewardTerm):
 
 @dataclass(eq=False)
 class CheckPassed(RewardTerm):
-    """1 if the named check passed (e.g. "wrong" for a Correct check, "no_concept" for PropertyForm)."""
+    """1 if the named check passed (e.g. "correct" for a Correct / TaskCheck check, "no_concept" for
+    PropertyForm)."""
 
-    check: str = "wrong"
+    check: str = "correct"
     name: str = "check"
 
     def __call__(self, rec, ep) -> float:
@@ -62,9 +64,9 @@ class CheckPassed(RewardTerm):
 
 
 def CorrectReward() -> CheckPassed:  # noqa: N802 - reads like the other terms in recipes
-    """1 if the judge's `Correct` check passed (reward term "correct")."""
+    """1 if the judge's `Correct` / `TaskCheck` check (named "correct") passed (reward term "correct")."""
 
-    return CheckPassed("wrong", "correct")
+    return CheckPassed("correct", "correct")
 
 
 def FormReward() -> CheckPassed:  # noqa: N802
@@ -95,9 +97,11 @@ class Custom(RewardTerm):
 
 
 class Reward:
-    """``Reward({term: weight, ...})``, or in config form ``Reward(terms={name: {"term": term, "weight": w}})``
-    (``name`` must equal the term's name). ``__call__`` returns the per-term values (stored in
-    ``TurnRecord.reward``); ``total`` the weighted sum."""
+    """``Reward({term: weight, ...})``, or in config form ``Reward(terms={name: {"term": term, "weight": w}})``:
+    the key names the term (a term whose name differs is copied under the key's name; ``weight`` defaults
+    to 1), e.g. YAML ``{correct: {term: {type: CorrectReward}, weight: 1}}``. ``__call__`` returns the
+    per-term values by name (stored in ``TurnRecord.reward``, so loggers can average each term); ``total``
+    the weighted sum."""
 
     def __init__(self, terms: dict) -> None:
         if all(isinstance(k, str) for k in terms):
@@ -105,7 +109,8 @@ class Reward:
             for k, spec in terms.items():
                 t, w = spec["term"], float(spec.get("weight", 1.0))
                 if t.name != k:
-                    raise ValueError(f"Reward.terms[{k!r}]: the key must equal the term's name {t.name!r}")
+                    t = copy.copy(t)  # the key is the name; the caller's term object is not mutated
+                    t.name = k
                 named[t] = w
             terms = named
         names = [t.name for t in terms]

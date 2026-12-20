@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ..core.paths import launch_env
+
 PACKAGES = ("torch", "transformers", "trl", "peft", "accelerate", "vllm", "datasets", "safetensors", "numpy",
             "omegaconf", "wandb")
 SLURM_VARS = ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "SLURM_JOB_NAME", "SLURM_JOB_PARTITION",
@@ -72,11 +74,12 @@ def gpus() -> list[dict[str, Any]]:
 def hardware(world: int | None = None) -> dict[str, Any]:
     g = gpus()
     return {"host": socket.gethostname(), "cpus": os.cpu_count(), "gpus": g, "gpu_model": g[0]["name"] if g else None,
-            "gpu_count": len(g), "world_size": world, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES")}
+            "gpu_count": len(g), "world_size": world,
+            "cuda_visible_devices": launch_env(("CUDA_VISIBLE_DEVICES",)).get("CUDA_VISIBLE_DEVICES")}
 
 
 def slurm() -> dict[str, str]:
-    return {k[6:].lower(): os.environ[k] for k in SLURM_VARS if k in os.environ}
+    return {k[6:].lower(): v for k, v in launch_env(SLURM_VARS).items()}
 
 
 def _git(*args: str) -> str | None:

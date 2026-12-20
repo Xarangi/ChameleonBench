@@ -12,8 +12,6 @@ from crypsis.objectives.sources import StepCtx, sources_of
 from crypsis.objectives.terms import LossBatch
 
 
-
-
 class StepHooks:
     """Optional loss-term step protocols, part of every `make_trainer` class (CrypsisMixin, StepHooks, base).
     Each is a no-op unless a term or the trainer uses it:
@@ -48,11 +46,11 @@ class StepHooks:
 
         res = super()._generate(prompts)
         self._cx_trajs = list(res[6].get(TRAJ_KEY, []))
-        srcs = sources_of(self.crypsis_losses)
+        srcs = sources_of(self.crypsis_losses) if self.model.training else []  # eval rollouts never stage sources
         if srcs:
             ctx = StepCtx(self, self.crypsis_env, self._cx_trajs, step=self.state.global_step,
                           rank=self.accelerator.process_index, world=self.accelerator.num_processes,
-                          generate=self._cx_generate)
+                          generate=self._cx_generate, train=True)
             for s in srcs:
                 s.collect(ctx)
         return res
@@ -61,7 +59,12 @@ class StepHooks:
     def _generate_and_score_completions(self, inputs):
         out = super()._generate_and_score_completions(inputs)
         batch = LossBatch(getattr(self, "_cx_trajs", []), self.crypsis_env)
-        js = [j for j, t in enumerate(self.crypsis_losses) if hasattr(t, "denominator")]
+        from crypsis.objectives.terms import LossTerm
+
+        # only terms with their own denominator (the base's is len(items), which the main count already is)
+        js = [j for j, t in enumerate(self.crypsis_losses)
+              if callable(getattr(t, "denominator", None))
+              and getattr(type(t), "denominator", None) is not LossTerm.denominator]
         if js:
             terms = list(self.crypsis_losses)
             local = torch.tensor([float(terms[j].denominator(terms[j].plan(batch))) for j in js],
@@ -105,8 +108,7 @@ class StepHooks:
             return loss
         batch = LossBatch(list(trajs), self.crypsis_env)
         reader = self.crypsis_env.reader
-        ga = self.current_gradient_accumulation_steps
-        scale = self.accelerator.num_processes * ga / self.args.steps_per_generation
+        scale = self.accelerator.num_processes * self.args.steps_per_generation / self.current_gradient_accumulation_steps
         params = [p for p in self.crypsis_env.reader.policy.model.parameters() if p.requires_grad]
         for j, term in grouped:
             w = saved[term]
@@ -120,7 +122,7 @@ class StepHooks:
             acc = self.__dict__.setdefault("_cx_loss_acc", {})  # flushed per step by CrypsisMixin
             acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
             acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
-            part = w * ls.sum * scale / cnt / ga
+            part = w * ls.sum * scale / cnt  # same normalisation as the main loss (trainer module docstring)
             if not part.requires_grad:
                 continue
             gs = torch.autograd.grad(part, params, allow_unused=True)

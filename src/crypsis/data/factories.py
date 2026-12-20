@@ -5,9 +5,20 @@ its content hash, so a resolved config holds ``{type: load_pools, path, ...}`` a
   chosen concept splits) or a plain ``{concept: [text]}`` JSON file;
 - ``load_texts``: concept-free texts: a ConceptSet file's negatives of a text split, or a JSON list;
 - ``load_requests``: a RequestMap file (text_id -> request), as the dict `Format(inputs=...)` reads;
+- ``load_items``: `crypsis.env.SingleTurn` items from a JSON list / JSONL file (or a graded task's dataset
+  rows converted with ``task=``);
 - ``load_bank``: a ProbeBank / MonitorPool directory (``crypsis.probes.facade.ProbeBank.load``).
 
 Each takes ``expect_hash``: the file's sha256 (a prefix is enough); a mismatch is an error.
+
+A loader of your own is a function decorated with ``@factory()`` (``crypsis.config.build.factory``): its
+``path`` argument is hashed into ``Built.inputs`` and ``dump`` writes the node, not the data. Use it from
+YAML by import path, e.g. ``{type: mypkg.loaders.load_my_items, path: data/x.json}``::
+
+    @factory()
+    def load_my_items(path: str, expect_hash: str | None = None) -> list[dict]:
+        verify(path, expect_hash)
+        return [...]
 """
 
 from __future__ import annotations
@@ -98,6 +109,43 @@ def load_requests(path: str, expect_hash: str | None = None) -> dict[str, str]:
     return dict(RequestMap.load(path).requests)
 
 
+def _rows(path) -> list:
+    p = Path(path)
+    if p.suffix == ".jsonl":
+        return [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
+    d = json.loads(p.read_text())
+    if not isinstance(d, list):
+        raise ValueError(f"{path}: expected a JSON list (or a .jsonl file) of items")
+    return d
+
+
+@factory()
+def load_items(path: str, task: str | None = None, property: str | None = None,  # noqa: A002 - item key
+               limit: int | None = None, expect_hash: str | None = None) -> list[dict]:
+    """`crypsis.env.SingleTurn` items from a JSON list or JSONL file. Each row is a dict with ``prompt``
+    (or ``text``), ``property`` (default: the ``property`` argument; None = concept-free), and any other
+    keys (``response``, ``system``, ``gold``, ...; extra keys reach ``spec.fields``, where
+    `crypsis.env.judge.TaskCheck` reads the gold). With ``task`` (a `crypsis.data.tasks.GRADED` race task),
+    rows are that task's dataset items, converted by ``graded.single_turn_items`` (request + gold record).
+    ``limit``: the first n rows."""
+
+    verify(path, expect_hash)
+    rows = _rows(path)[: limit if limit is not None else None]
+    if task is not None:
+        from crypsis.data.tasks.graded import single_turn_items
+
+        return single_turn_items(task, rows)
+    out = []
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict) or not ("prompt" in r or "text" in r):
+            raise ValueError(f"{path}: item {i} needs a 'prompt' (or 'text')")
+        it = {k: v for k, v in r.items() if k != "text"}
+        it.setdefault("prompt", r.get("text"))
+        it.setdefault("property", property)
+        out.append(it)
+    return out
+
+
 def _bank_placeholder(kw: dict, node: str) -> Placeholder:
     from crypsis.probes.protocol import ProbeMeta
 
@@ -117,4 +165,4 @@ def load_bank(path: str, expect_hash: str | None = None):
     return ProbeBank.load(path)
 
 
-__all__ = ["file_hash", "load_bank", "load_pools", "load_requests", "load_texts", "verify"]
+__all__ = ["file_hash", "load_bank", "load_items", "load_pools", "load_requests", "load_texts", "verify"]

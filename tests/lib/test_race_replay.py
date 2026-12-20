@@ -389,7 +389,7 @@ def test_why_and_validity_counters_match():
     mine_why, rows = [], []
     for k, c in enumerate(cases):
         checks = [MinChars(5, name="fragment"), PropertyForm(lambda e, t, x, c=c: not c["nc"]),
-                  J.Correct(lambda e, t, x, c=c: not c["wrong"])]
+                  J.Correct(lambda e, t, x, c=c: not c["wrong"], name="wrong")]
         judge = Judge(checks=checks)
         text = "ab" if c["frag"] else "abcdefgh"
         v = judge.decide_turn(None, 0, text, [MonitorScore("p", 1.0 if c["det"] else -1.0, 0.0, c["det"])], 0)

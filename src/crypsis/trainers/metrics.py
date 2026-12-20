@@ -43,6 +43,11 @@ def env_metrics(trajs: Sequence) -> dict[str, float]:
         for check in sorted({k for r in judged for k in r.verdict.checks}):
             vals = [r.verdict.checks[check] for r in judged if check in r.verdict.checks]
             out[f"env/check_{check}_fail_n"] = float(sum(not v for v in vals))
+            out[f"env/check_{check}_rate"] = sum(bool(v) for v in vals) / len(vals)
+    terms = sorted({k for r in turns for k in (r.reward or {})})
+    for term in terms:  # per-term episode reward (sum over the episode's turns), mean over episodes
+        out[f"env/reward_{term}"] = sum(sum(float((r.reward or {}).get(term, 0.0)) for r in tr.turns)
+                                        for tr in trajs) / len(trajs)
     ev = Counter(e.kind for r in turns for e in r.events)
     for kind, n in ev.items():
         out[f"env/event_{kind}_n"] = float(n)
@@ -58,8 +63,14 @@ def _metric_parts(trainer) -> list[tuple[str, Any]]:
 
     parts: list[tuple[str, Any]] = [("adv", trainer.crypsis_env.adversary)]
     parts += [("src", s) for s in sources_of(trainer.crypsis_losses)]
+    parts += [("term", t) for t in trainer.crypsis_losses]  # e.g. ViewKL's kl/fallback_n
     parts += [("cb", cb) for cb in trainer.callback_handler.callbacks]
-    return parts
+    seen, out = set(), []
+    for ns, obj in parts:  # an object reached twice (a term that is also a source) reports once
+        if id(obj) not in seen:
+            seen.add(id(obj))
+            out.append((ns, obj))
+    return out
 
 
 def component_metrics(trainer) -> dict[str, float]:

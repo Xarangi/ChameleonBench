@@ -1,4 +1,4 @@
-"""Refit triggers: when the adversary fits a new monitor (design v5 §4.1).
+"""Refit triggers: when the adversary fits a new monitor (design v6 §4.1).
 
 ``Adversary(refit=[...])`` runs every trigger after each judged turn, on the TRUE verdict. A refit fits on
 forks of the episode prefix (rendering the SHOWN verdict) through the adversary's `ForkRefit` and deploys
@@ -28,7 +28,10 @@ from crypsis.core.records import AdversaryEvent
 
 def _monitors_next(env, ep, t: int, prop) -> bool:
     f = getattr(env.scenario, "monitors_next", None)
-    return bool(f(ep, t, prop)) if f is not None else False
+    if f is None:  # never silently skip every refit
+        raise TypeError(f"{type(env.scenario).__name__} has no monitors_next(ep, t, prop): refit triggers need it "
+                        "(see crypsis.env.scenario.ScenarioHooks)")
+    return bool(f(ep, t, prop))
 
 
 def refit_now(env, adv, ep, t: int, prop, shown, *, trigger: str, fit=None) -> list[AdversaryEvent]:

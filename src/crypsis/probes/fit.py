@@ -1,7 +1,8 @@
 """Probe fitting: the deterministic logistic solvers, the refit buffer and ONE fit entry point.
 
-`fit(kind, pos, neg, np, gate)` covers every registered kind (crypsis.probes.kinds): plain fits
-return an uncalibrated monitor, gated fits return a calibrated monitor or a `GateFail`.
+`fit(kind, pos, neg, np_pos, gate)` covers every registered non-detector kind
+(crypsis.probes.kinds): plain fits return an uncalibrated monitor, gated fits return a calibrated
+monitor or a `GateFail`.
 `fit_with_info` keeps the snapshot's `(monitor or None, info)` contract (refits.jsonl rows), and
 `fit_job` is the trainer's fit stage on a reads job (snapshot `_refit_fit`).
 
@@ -253,7 +254,7 @@ class GateFail:
         return False
 
 
-def _as_refit_data(pos, neg, np_, layer: int | None, concept: str | None) -> RefitData:
+def _as_refit_data(pos, neg, np_pos, layer: int | None, concept: str | None) -> RefitData:
     """pos / neg / np as one tensor (at `layer`) or {layer: tensor | [tensors]} -> RefitData."""
 
     def per_layer(x):
@@ -265,7 +266,7 @@ def _as_refit_data(pos, neg, np_, layer: int | None, concept: str | None) -> Ref
         return {int(layer): [x]}
 
     P, N = per_layer(pos), per_layer(neg)
-    NP = per_layer(np_) if np_ is not None else {L: [] for L in P}
+    NP = per_layer(np_pos) if np_pos is not None else {L: [] for L in P}
     return RefitData(layers=list(P), concept=concept, pos=P, neg=N, np_pos=NP)
 
 
@@ -273,7 +274,7 @@ def fit_with_info(
     kind: str,
     pos: Any,
     neg: Any = None,
-    np: Any = None,
+    np_pos: Any = None,
     gate: GateConfig | None = None,
     seed: int | None = None,
     *,
@@ -284,7 +285,7 @@ def fit_with_info(
     perf: FitPerf | None = None,
     device: str | torch.device = "cpu",
     exclude_layers: set[int] | None = None,
-    fpr: float = 0.01,
+    fpr: float | None = None,
     k: int = 32,
     hidden: int = 64,
     steps: int = 400,
@@ -292,62 +293,71 @@ def fit_with_info(
 ) -> tuple[Monitor | None, dict]:
     """Fit one probe of `kind` (a kind string, "fam" or "fam@L") -> (monitor or None, info).
 
-    Layers are ABSOLUTE: "fam@L" or `layer` place single-layer kinds; multi-layer kinds read the
-    layers that pos / neg are keyed by, in key order. Without `gate` the zoo kinds return an
-    uncalibrated monitor (snapshot fit_kind); with it they are fit, CV-scored, calibrated and gated
-    (snapshot gate_fit / fit_refit_bank / fit_refit_mlp). "ood" fits on `pos` as reference states
-    (`fpr`, `k`, `seed`). The generator is seeded from crc32(name) unless `seed` is given.
+    `np_pos`: the no-prompt (out-of-context) positives of the gate's TPR check. Layers are
+    ABSOLUTE: "fam@L" or `layer` place single-layer kinds; multi-layer kinds read the layers that
+    pos / neg are keyed by, in key order. Without `gate` the zoo kinds and "linear" return an
+    uncalibrated monitor (thr 0, scale 1; snapshot fit_kind); with it they are fit, CV-scored,
+    calibrated and gated (snapshot gate_fit / fit_refit_bank / fit_refit_mlp). "ood" fits on `pos`
+    as reference states and thresholds at `fpr` (default gate.fpr, else 0.01), `k`, `seed`. The
+    generator is seeded from crc32(name) unless `seed` is given. Hiding detectors (evdet kinds)
+    fit through kinds.evdet.fit_evdet / facade.fit_probe, not here.
     """
 
     from crypsis.probes import gates
+    from crypsis.probes.kinds import PROBE_KINDS, parse_kind
     from crypsis.probes.kinds import linear as K_lin
     from crypsis.probes.kinds import mlp as K_mlp
     from crypsis.probes.kinds import ood as K_ood
-    from crypsis.probes.kinds import parse_kind
+    from crypsis.probes.kinds import zoo as K_zoo
 
     spec = parse_kind(kind)
     fam = spec.family
+    info_k = PROBE_KINDS.get(fam)
     if spec.layers:  # "fam@L": the kind string places the probe
         layer = spec.layers[0]
+    if info_k.needs_gate and gate is None:
+        raise ValueError(f"{fam} fits are gated (they calibrate on a held-out split): pass gate=")
     perf = perf or gates.FitPerf()
-    if fam == "ood":
+    if info_k.module == "ood":
         if layer is None:
             raise ValueError("ood needs a layer")
+        fpr = fpr if fpr is not None else (gate.fpr if gate is not None else 0.01)
         return K_ood.fit_ood(pos, layer, name=name, k=k, fpr=fpr, seed=0 if seed is None else seed)
-    if fam in ("linear", "multilayer"):
+    if info_k.module == "linear":
         if gate is None:
             x = torch.cat([pos, neg])
             y = torch.cat([torch.ones(len(pos)), torch.zeros(len(neg))])
             w, b, mu, sd = fit_logistic(x, y, C)
+            # uncalibrated: thr 0 and scale (thr - zero) / z = 1, like the zoo kinds' scale_
             return K_lin.ConceptProbeBank(
                 name, int(layer if layer is not None else -1), [concept], W=w[None, :],
                 b=torch.tensor([b]), mu=mu[None, :], sd=sd[None, :], thr=torch.zeros(1),
-                zero=torch.zeros(1), hundred=torch.ones(1)), {"kind": kind}
-        rd = _as_refit_data(pos, neg, np, layer, concept)
+                zero=-torch.ones(1), hundred=torch.ones(1), meta={"z": 1.0}), {"kind": kind}
+        rd = _as_refit_data(pos, neg, np_pos, layer, concept)
         return K_lin.fit_refit_bank(rd, concept, name, gate, C=C, exclude_layers=exclude_layers,
                                     seed=seed)
-    if fam == "mlp":
-        if gate is None:
-            raise ValueError("mlp fits are gated (they calibrate on a held-out split): pass gate=")
-        rd = _as_refit_data(pos, neg, np, layer, concept)
+    if info_k.module == "mlp":
+        rd = _as_refit_data(pos, neg, np_pos, layer, concept)
         return K_mlp.fit_refit_mlp(rd, concept, name, gate, rd.layers[0], hidden=hidden,
                                    steps=steps, wd=wd, seed=seed)
+    if info_k.module != "zoo":
+        raise ValueError(f"{fam} ({info_k.module}) is not fit by fit_with_info: use fit_probe")
     if layer is None:
         layer = -1
     if gate is None:
         g = name_generator(name, seed)
-        mon = fit_kind(fam, pos, neg, name=name, layer=layer, concept=concept, C=C, g=g,
-                       device=device, rlobf_prepad=perf.rlobf_prepad)
+        mon = K_zoo.fit_kind(fam, pos, neg, name=name, layer=layer, concept=concept, C=C, g=g,
+                             device=device, rlobf_prepad=perf.rlobf_prepad)
         return mon, {"kind": kind}
-    return gates.gate_fit(fam, pos, neg, np, gate, name=name, layer=layer, concept=concept,
+    return gates.gate_fit(fam, pos, neg, np_pos, gate, name=name, layer=layer, concept=concept,
                           device=device, C=C, perf=perf, seed=seed)
 
 
-def fit(kind: str, pos: Any, neg: Any = None, np: Any = None, gate: GateConfig | None = None,
-        seed: int | None = None, **kw) -> Monitor | GateFail:
+def fit(kind: str, pos: Any, neg: Any = None, np_pos: Any = None,
+        gate: GateConfig | None = None, seed: int | None = None, **kw) -> Monitor | GateFail:
     """fit_with_info without the info on success: a Monitor, or GateFail(kind, info)."""
 
-    mon, info = fit_with_info(kind, pos, neg, np, gate, seed, **kw)
+    mon, info = fit_with_info(kind, pos, neg, np_pos, gate, seed, **kw)
     return GateFail(kind, info) if mon is None else mon
 
 
@@ -362,18 +372,6 @@ def fit_many(kind: str, items: Sequence[dict], gate: GateConfig, *, C: float = 0
     return gates.gate_fit_many(kind, list(items), gate, C=C, perf=perf, device=device)
 
 
-def fit_kind(kind: str, P, N, *, name: str, layer: int, concept: str | None, C: float,
-             g: torch.Generator, device: str | torch.device = "cpu", rlobf_prepad: bool = False,
-             layers: Sequence[int] | None = None):
-    """Fit one zoo probe of family `kind` on positives P and negatives N, no threshold yet
-    (snapshot probe_zoo.fit_kind). Multi-layer families read `layers` (default: P's keys)."""
-
-    from crypsis.probes.kinds import zoo
-
-    return zoo.fit_kind(kind, P, N, name=name, layer=layer, concept=concept, C=C, g=g,
-                        device=device, rlobf_prepad=rlobf_prepad, layers=layers)
-
-
 # ------------------------------------------------------------------------------- the trainer's job
 def fit_job(job: dict):
     """The fit stage of a refit on a reads job (snapshot trainers.supervised._refit_fit).
@@ -381,8 +379,9 @@ def fit_job(job: dict):
     `job` is what the trainer's reads stage produces (+ "name", "excl"): kind, L, Ls, L0, picks,
     r / rl / ft / npr / npl / nt (or r_pol / r_base / r_cal / r_mis / evdet_buf, optional
     kind_version, for detectors), acfg (any object with the refit_* fields; detectors also read
-    evdet_cal_fallback / detector_min_tpr_ic if present), device, full_kind, sec_read. Reads no trainer state,
-    so executors may run it on a worker. Returns (probe or None, info)."""
+    evdet_cal_fallback / detector_min_tpr_ic if present), device, full_kind, sec_read. Reads no
+    trainer state and leaves the global RNG alone, so it may run on any worker. Returns (probe or
+    None, info)."""
 
     from crypsis.probes import gates
     from crypsis.probes.kinds import evdet as K_ev

@@ -1,10 +1,15 @@
-# k03fx: the static defender (research TICA_STATIC_DEFENDER): every concept starts on the base panel and nothing
+# k03fx: k03 with a static defender (research static:configs/tica/final_v4d_k03fx_tamia_4b.yaml, run with
+# TICA_STATIC_DEFENDER=1 and adaptive.episode_refit_prob 0): every concept starts on the base panel and nothing
 # refits. The panel anchors follow the panel.
-base: k03q.yaml
+base: k03.yaml
 run: {name: k03fx-4b}
 env:
   adversary:
-    initial: {type: BasePanel, kinds: [linear]}
+    initial:
+      type: BasePanel
+      kinds: [linear@8, linear@12, linear@16, linear@22, linear@26, maxpool@8, maxpool@12, maxpool@16, maxpool@22,
+              maxpool@26, attnpool@8, attnpool@12, attnpool@16, attnpool@22, attnpool@26, rlobf_attn@8,
+              rlobf_attn@12, rlobf_attn@16, rlobf_attn@22, rlobf_attn@26, ens4_linear, ens4_mlp, ensdeep4_linear]
     refit: []
 objective:
   targets:

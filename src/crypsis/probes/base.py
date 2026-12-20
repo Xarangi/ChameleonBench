@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -47,6 +47,14 @@ class Monitor(Protocol):
     def scale(self, concepts: Sequence[str | None]) -> torch.Tensor: ...
 
 
+def n_rows(x: Any) -> int:
+    """Batch size of a monitor input: [n, d] rows, n per-token tensors, or {layer: either}."""
+
+    if isinstance(x, Mapping):
+        return n_rows(next(iter(x.values())))
+    return len(x)
+
+
 def monitor_layers(mon: Any) -> list[int]:
     """Every absolute layer `mon` reads."""
 
@@ -56,8 +64,13 @@ def monitor_layers(mon: Any) -> list[int]:
 class ScalarMonitor:
     """Base of the single-concept zoo monitors: one scalar threshold `thr` and calibration scale
     `scale_` (the SD of held-out negative scores; p = sigmoid((s - thr) / scale)). Subclasses set
-    name / layer / concept and implement logits() and to()."""
+    name / layer / concept and implement logits() and to() (which returns an independent copy:
+    state() saves it, so it must never move or alias the live monitor's tensors / modules).
 
+    Class attributes: `kind` (the kind family, if fixed by the class), `generic` (True: one score
+    judges every concept, e.g. the hiding detectors)."""
+
+    generic = False
     needs_tokens = False
     layers_used: list[int] | None = None
     scale_: float = 1.0

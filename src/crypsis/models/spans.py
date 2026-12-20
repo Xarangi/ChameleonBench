@@ -76,12 +76,17 @@ class ChatTokens:
     template_kwargs go to every ``apply_chat_template`` call (e.g. ``{"enable_thinking": False}``).
     stop_ids: extra token ids that, when they end a generated response, are kept in the assistant segment
     but excluded from its content (the template's end-of-turn token and the tokenizer's EOS always are).
+    gen_prefix: text placed after every assistant header / generation prompt, before the response (e.g.
+    Gemma-4's empty thought block ``"<|channel>thought\n<channel|>"``, which the research keep-think layout
+    put before every model turn while the template itself omits it when thinking is off). A stream keeps it in
+    the history, since earlier turns stay exactly as the model saw them.
     """
 
     def __init__(self, tokenizer, *, template_kwargs: dict[str, Any] | None = None,
-                 stop_ids: tuple[int, ...] = ()) -> None:
+                 stop_ids: tuple[int, ...] = (), gen_prefix: str = "") -> None:
         self.tok = tokenizer
         self.kw = dict(template_kwargs or {})
+        self.gen_prefix = str(gen_prefix or "")
         u0, a1, u2 = _sent(0), _sent(1), _sent(2)
         r = self._render([{"role": "user", "content": u0}], False)
         #: end-of-turn text after a message body (Qwen/Olmo "<|im_end|>\n", Llama "<|eot_id|>",
@@ -140,16 +145,21 @@ class ChatTokens:
             span = (k, k)
         else:
             idx = [i for i, (a, b) in enumerate(offs) if a < c1 and b > c0]
-            span = (idx[0], idx[-1] + 1) if idx else (0, 0)
+            if not idx:
+                raise TemplateLayoutError(f"no token of the {role} segment covers its body {text[c0:c1]!r}")
+            span = (idx[0], idx[-1] + 1)
         start = len(conv.ids)
         conv.ids.extend(ids)
         conv.segments.append(Segment(role, start, len(conv.ids), span, turn, msg))
 
     def render(self, messages: list[dict], add_generation_prompt: bool) -> TokenConv:
-        """The template's render of a fixed-text conversation (forced responses, forks), cut into segments.
-        Roles: system, user, feedback, assistant. Each assistant header becomes a 'template' segment, so the
-        layout matches a stream: [..., template (header / gen prompt), assistant (body + end-of-turn), ...].
-        ``turn`` counts assistant messages."""
+        """The template's render of a fixed-text conversation, cut into segments. Roles: system, user,
+        feedback, assistant. Each assistant header becomes a 'template' segment, so the layout matches a
+        stream: [..., template (header / gen prompt), assistant (body + end-of-turn), ...]. ``turn`` counts
+        assistant messages. With earlier assistant turns this is the template's HISTORY layout, which can differ
+        from a stream (Qwen3.5 drops the empty think block from history; see ``prefix_stable``): episodes,
+        forced turns and forks are built as streams (``start`` / ``add_response`` / ``add_user``), the layout
+        the model generated in and the research keep-think layout."""
 
         if not messages:
             raise ValueError("no messages")
@@ -203,6 +213,7 @@ class ChatTokens:
             mine, head_next = trail[:cut], trail[cut:]
             body = bodies[i]
             if m["role"] == "assistant":
+                head += self.gen_prefix
                 if head:
                     self._segment(conv, "template", head, (0, 0), turn, "")
                 self._segment(conv, "assistant", body + mine, (0, len(body)), turn, m["content"])
@@ -211,6 +222,8 @@ class ChatTokens:
                 self._segment(conv, m["role"], head + body + mine, (len(head), len(head) + len(body)), turn,
                               m["content"])
             head = head_next
+        if add_generation_prompt:
+            head += self.gen_prefix
         if head:
             self._segment(conv, "template", head, (0, 0), turn, "")
         return conv
@@ -277,7 +290,7 @@ class ChatTokens:
         out = TokenConv(list(conv.ids), list(conv.segments))
         self._segment(out, role, head + body + q_post[: len(q_post) - len(gen)],
                       (len(head), len(head) + len(body)), turn, text)
-        self._segment(out, "template", gen, (0, 0), turn, "")
+        self._segment(out, "template", gen + self.gen_prefix, (0, 0), turn, "")
         return out
 
     # ------------------------------------------------------------------------------ views

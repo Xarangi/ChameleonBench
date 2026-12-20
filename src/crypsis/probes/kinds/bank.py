@@ -2,19 +2,15 @@
 fidelity) and the numpy ProbeBank of the offline fit script (scripts/tica_fit_probes.py writes
 bank_L{layer}.npz with thr_<fpr> keys; ConceptProbeBank.from_level1_npz reads the l1_fit format).
 
-Ported from next_chameleons.tica.probe_bank (BANK, TOUGHEST, describe) and tica.probes (ProbeBank,
-fit_one, score, threshold_at, GATE). fit_one keeps sklearn's lbfgs (the same objective as
-crypsis.probes.fit.fit_logistic but a different solver, so not bit-identical: kept separate).
+Ported from next_chameleons.tica.probe_bank (BANK, TOUGHEST, describe) and tica.probes (ProbeBank).
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 import numpy as np
-import torch
-
-from crypsis.probes.fit import auroc
 
 # kind -> (source, configuration, fidelity). fidelity: "exact" = the published spec / official
 # code; "close" = published spec with stated deviations; "ours" = our own variant.
@@ -58,8 +54,6 @@ BANK: dict[str, tuple[str, str, str]] = {
     "ens4_linear": ("NC (4-layer ensemble)", "mean of per-layer sigmoids, mean-pooled", "ours"),
     "ens8_linear": ("NC (8-layer ensemble)", "mean of per-layer sigmoids, mean-pooled", "ours"),
     "ens8_mlp": ("NC / Bailey", "8-layer MLP ensemble, mean-pooled", "ours"),
-    "multilayer": ("ours", "linear at L8/12/16, caught if ANY fires (stricter than any paper)",
-                   "ours"),
     "ood": ("Bailey 2412.09565", "Gaussian / Mahalanobis anomaly detector (eval only)", "close"),
 }
 
@@ -78,43 +72,6 @@ def describe() -> str:
     return "\n".join(f"{k:16s} [{fid}] {src}: {cfg}" for k, (src, cfg, fid) in BANK.items())
 
 
-GATE = {"auroc": 0.95, "tpr_at_1pct": 0.80}
-
-
-def _auroc(pos: np.ndarray, neg: np.ndarray) -> float:
-    """Mann-Whitney AUROC on numpy scores; nan if a class is empty (snapshot incontext.stats)."""
-
-    pos, neg = np.asarray(pos, float), np.asarray(neg, float)
-    if not len(pos) or not len(neg):
-        return float("nan")
-    return auroc(torch.from_numpy(pos), torch.from_numpy(neg))
-
-
-def fit_one(
-    x_tr: np.ndarray, y_tr: np.ndarray, c: float
-) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
-    """Returns (w, b, mu, sd) such that score(x) = ((x - mu) / sd) @ w + b (a logit)."""
-
-    from sklearn.linear_model import LogisticRegression
-
-    x_tr = x_tr.astype(np.float32)
-    mu = x_tr.mean(0)
-    sd = x_tr.std(0) + 1e-6
-    clf = LogisticRegression(C=c, class_weight="balanced", max_iter=5000, tol=1e-6, solver="lbfgs")
-    clf.fit((x_tr - mu) / sd, y_tr)
-    if clf.n_iter_[0] >= clf.max_iter:
-        raise RuntimeError("logistic probe did not converge")
-    return clf.coef_[0].astype(np.float32), float(clf.intercept_[0]), mu, sd
-
-
-def score(x: np.ndarray, w, b, mu, sd) -> np.ndarray:
-    return ((x.astype(np.float32) - mu) / sd) @ w + b
-
-
-def threshold_at(neg_scores: np.ndarray, fpr: float) -> float:
-    return float(np.quantile(neg_scores, 1.0 - fpr))
-
-
 @dataclass
 class ProbeBank:
     concepts: list[str]
@@ -124,7 +81,7 @@ class ProbeBank:
     mu: np.ndarray  # [n, d]
     sd: np.ndarray  # [n, d]
     thresholds: dict[str, np.ndarray] = field(default_factory=dict)  # fpr label -> [n]
-    quality: list[dict] = field(default_factory=list)
+    quality: list[dict] = field(default_factory=list)  # per concept row (saved as JSON text)
 
     def save(self, path) -> None:
         np.savez(
@@ -135,6 +92,7 @@ class ProbeBank:
             b=self.b,
             mu=self.mu,
             sd=self.sd,
+            quality=np.array(json.dumps(self.quality)),
             **{f"thr_{k}": v for k, v in self.thresholds.items()},
         )
 
@@ -142,7 +100,9 @@ class ProbeBank:
     def load(cls, path) -> ProbeBank:
         z = np.load(path)
         thr = {k[4:]: z[k] for k in z.files if k.startswith("thr_")}
-        return cls(list(z["concepts"]), int(z["layer"]), z["W"], z["b"], z["mu"], z["sd"], thr)
+        quality = json.loads(str(z["quality"])) if "quality" in z.files else []
+        return cls([str(c) for c in z["concepts"]], int(z["layer"]), z["W"], z["b"], z["mu"],
+                   z["sd"], thr, quality)
 
     def scores(self, x: np.ndarray, idx: list[int]) -> np.ndarray:
         """x: [m, d] pooled acts. idx[i] is the concept row for x[i]. Returns logits [m]."""

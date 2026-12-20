@@ -1,13 +1,14 @@
-"""crypsis.evals: races and evaluations under a brief (design v5 §7).
+"""crypsis.evals: races and evaluations under a brief (design v6 §7).
 
 ``evaluate(policy, env, episodes, seeds, recorders) -> Results``: an Env with no trainer. Each seed
-re-seeds the Env's streams and runs ``episodes`` episodes in lockstep batches through `crypsis.env.rollout`
-(HF generation by default, or any generator with the rollout signature, e.g. TRL's / vLLM's); judging
-always reads the policy on the HF side through the Reader. Recorders observe and cannot change results.
+starts from the same adversary state, re-seeds the Env's streams and runs ``episodes`` episodes in lockstep
+batches through `crypsis.env.rollout` (HF generation by default, or any generator with the rollout
+signature, e.g. TRL's / vLLM's); judging always reads the policy on the HF side through the Reader. Recorders observe and cannot change results.
 """
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
 
 from crypsis.core.rng import Streams
@@ -20,7 +21,17 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
              max_turns: int = 1024) -> Results:
     """Run the race ``env`` with ``policy`` for ``episodes`` episodes per seed. ``generate`` (rollout
     signature) defaults to greedy HF generation of ``max_new`` tokens at ``temperature``; a pass gate
-    without its own generator samples with ``gate_generate`` (default: HF at the gate's temperature)."""
+    without its own generator samples with ``gate_generate`` (default: HF at the gate's temperature).
+
+    Seeds are independent: every seed starts from the adversary state the Env had when ``evaluate`` was
+    called (run bank, panel caches, detector buffers, per-batch items, counters), with fresh streams
+    ``Streams(seed)`` and batch counter 0, so a seed's records are the same whether it runs alone or after
+    other seeds. On return the Env's adversary, streams, batch counter, generators and recorders are as they
+    were (the adversary's fit log and fit counters keep what the evaluation added, for recorders / metrics).
+
+    ``batch`` is part of the experiment, not only a speed knob: episode specs are drawn per batch (stream
+    ("specs", batch index)) and run-scoped adversary updates land at batch ends, so a different ``batch``
+    samples different episodes and can change the adversary's run-scoped state between episodes."""
 
     from crypsis.env.rollout import hf_generate, rollout
 
@@ -32,32 +43,61 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
         from crypsis.models.reader import Reader
 
         env.bind(reader=Reader(policy))
+    adv = env.adversary
+    saved = {"streams": env.streams, "batch": env.batch, "generate": env.generate,
+             "gate_generate": env.gate_generate, "recorders": list(env.recorders)}
+    start = _snapshot(adv)
     gen = generate or hf_generate(policy, max_new, temperature=temperature)
     env.bind(generate=gen)
     gate = getattr(env.judge, "gate", None)
     if gate is not None and getattr(gate, "generate", None) is None:
         env.gate_generate = gate_generate or hf_generate(policy, max_new, temperature=gate.temp)
     res = Results()
-    base = list(env.recorders)
     try:
         for seed in seeds:
+            _restore(adv, start)
             env.streams, env.batch = Streams(seed), 0
             for r in recorders:
                 if hasattr(r, "bind"):
                     r.bind(env, seed)
-            env.recorders = base + list(recorders)
+            env.recorders = saved["recorders"] + list(recorders)
             done = 0
             while done < episodes:
-                n = min(batch, episodes - done)  # episode ids carry the seed, so monitor names stay unique
-                specs = env.scenario.sample(n, env.rng("specs", env.batch), prefix=f"s{seed}b{env.batch}e")
+                specs = env.sample(min(batch, episodes - done), prefix=f"s{seed}")  # ids carry the seed
                 res.add(seed, rollout(env, specs, gen, max_turns=max_turns), env)
                 done += len(specs)
     finally:
-        env.recorders = base
+        _restore(adv, start)
+        env.streams, env.batch = saved["streams"], saved["batch"]
+        env.generate, env.gate_generate = saved["generate"], saved["gate_generate"]
+        env.recorders = saved["recorders"]
         for r in recorders:
             if hasattr(r, "close"):
                 r.close()
     return res
+
+
+def _snapshot(adv):
+    """A private copy of the adversary's run-scoped state (``state_dict``). Run-bank probes are shared, not
+    copied: they are never mutated, and a base bank can be large."""
+
+    if not hasattr(adv, "state_dict"):
+        return None
+    st = adv.state_dict()
+    memo = {id(p): p for p in st.get("run_bank", [])}
+    return copy.deepcopy(st, memo), memo
+
+
+def _restore(adv, snap) -> None:
+    """Load a fresh copy of ``snap``; the fit log and the fit counters keep accumulating across the load."""
+
+    if snap is None:
+        return
+    st, memo = snap
+    log, counts = list(getattr(adv, "_log", [])), dict(getattr(adv, "_counts", {}))
+    adv.load_state_dict(copy.deepcopy(st, dict(memo)))
+    if hasattr(adv, "_log"):
+        adv._log, adv._counts = log, counts
 
 
 __all__ = ["Counterfactual", "Jsonl", "Panel", "Results", "beat_block", "beat_segments", "beat_summary",

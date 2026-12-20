@@ -3,9 +3,6 @@
 Everything here is plain data: no model calls, no torch ops beyond holding tensors. The rule is token-first:
 a conversation is the append-only list of token ids the model actually saw or produced, cut into role
 segments. Text is kept beside the ids for logging, but nothing re-tokenises text to recover ids.
-
-`crypsis.core.types.Verdict` is the legacy (tica ``observe``) shape and is kept for the ported modules; new
-code uses `records.Verdict`.
 """
 
 from __future__ import annotations

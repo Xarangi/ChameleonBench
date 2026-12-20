@@ -174,7 +174,7 @@ def test_build_sharing_and_sections():
     from crypsis.core.rng import derive
 
     assert b.env_seed == derive(1, "env") and b.env.streams.seed == b.env_seed
-    assert (b.rollout.max_turns, b.record.text, b.record.mirror.wandb, b.perf.read_batch) == (24, "all", None, None)
+    assert (b.rollout.max_turns, b.record.text, b.record.mirror.wandb, b.perf.read_batch) == (None, "all", None, None)
     assert b.trainer == {"backend": "trl.grpo", "args": {"learning_rate": 1e-5}}
     d = dump(b)
     assert d["env"]["scenario"]["pools"] == "${data.pools}"
@@ -197,7 +197,7 @@ def test_function_nodes_and_opaque():
 
     assert c.grader is file_hash
     assert dump(c) == {"type": "Correct", "grader": {"type": "fn", "ref": "crypsis.data.factories:file_hash"},
-                       "name": "wrong"}
+                       "name": "correct"}
     r = make({"type": "Real", "render": fn})
     assert r.render is default_text and dump(r)["render"] == fn
     with pytest.raises(ConfigError, match="only `ref`"):
@@ -313,7 +313,8 @@ ARGS = {
 SKIP = {"Policy", "Reader", "ChatTokens", "fit_probe", "calibrate_probe", "MonitorProbe", "wrap", "Probe", "rollout",
         "hf_generate", "make_trainer", "evaluate", "Results", "pairs", "passing", "as_dataset", "LossBatch",
         "TurnRecord", "Trajectory", "Verdict", "EpisodeSpec", "TokenConv", "ReadRequest", "Logprobs", "Logits",
-        "load_pools", "load_texts", "load_bank", "load_requests", "load_policy", "Custom", "LossTerm"}
+        "load_pools", "load_texts", "load_bank", "load_requests", "load_items", "load_policy",
+        "load_gsm_pool", "load_free_pool", "load_apps_tasks", "load_families", "Custom", "LossTerm"}
 
 
 @pytest.mark.parametrize("name", sorted(set(ALIASES) - SKIP))
@@ -342,3 +343,28 @@ def test_recipe_hash_is_site_independent():
     assert ha == hb == cfg
     assert orig is None or orig is L.Paths
     assert recipe_hash(cfg) == recipe_hash(cfg)
+
+
+def test_yaml_delete_inherited_keys_and_null_overrides(tmp_path):
+    from crypsis.config.loader import ConfigError, apply_override
+
+    (tmp_path / "b.yaml").write_text("objective: {losses: {hide: {weight: 1}, kl: {weight: 2}}}\n"
+                                     "record: {mirror: {wandb: null}}\n")
+    (tmp_path / "d.yaml").write_text("base: b.yaml\nobjective: {losses: {~hide: null}}\n")
+    cfg = load(tmp_path / "d.yaml")
+    assert cfg["objective"]["losses"] == {"kl": {"weight": 2}}
+    (tmp_path / "e.yaml").write_text("base: b.yaml\nobjective: {losses: {~nope: null}}\n")
+    with pytest.raises(ConfigError, match="nothing named 'nope'"):
+        load(tmp_path / "e.yaml")
+    (tmp_path / "f.yaml").write_text("objective: {~hide: null}\n")
+    with pytest.raises(ConfigError, match="nothing to delete"):
+        load(tmp_path / "f.yaml")
+    # an override through a null node creates the mapping; through a missing one only with +
+    apply_override(cfg, "record.mirror.wandb.project=x")
+    assert cfg["record"]["mirror"]["wandb"] == {"project": "x"}
+    with pytest.raises(ConfigError, match="no node"):
+        apply_override(cfg, "recrd.mirror.x=1")
+    apply_override(cfg, "+run.notes.a=1")
+    assert cfg["run"]["notes"] == {"a": 1}
+    with pytest.raises(ConfigError, match="mapping"):
+        apply_override(cfg, "objective.losses[0]=1")

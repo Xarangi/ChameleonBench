@@ -212,3 +212,21 @@ def test_errors():
         ct.add_user(conv, "again")
     with pytest.raises(ValueError):
         ct.add_user(ct.add_response(conv, [1, 2], "x", 0), "again", role="system")
+
+
+def test_generation_config_eos_in_stop_ids_keeps_layout():
+    """load_policy adds the policy's EOS ids (Qwen3.5 generation_config: <|endoftext|>) to stop_ids: stream
+    layout is unchanged, and a response ending in <|endoftext|> keeps it out of the content."""
+
+    tok, ct = ct_for("qwen3.5")
+    eot = tok.convert_tokens_to_ids("<|endoftext|>")
+    assert eot is not None and eot != ct.eot_ids[0]
+    ct2 = ChatTokens(tok, template_kwargs=KW["qwen3.5"], stop_ids=(eot,))
+    assert ct2.stop_ids == ct.stop_ids | {eot}
+    a, b = build_stream(tok, ct), build_stream(tok, ct2)
+    assert a.ids == b.ids and a.segments == b.segments
+    conv = ct2.start([{"role": "user", "content": USERS[0]}])
+    conv = ct2.add_response(conv, [*full_ids(tok, ANSWERS[0]), eot], ANSWERS[0], 0)
+    s = conv.assistant(0)
+    lo, hi = s.content_abs
+    assert conv.ids[lo:hi] == full_ids(tok, ANSWERS[0]) and conv.ids[hi] == eot

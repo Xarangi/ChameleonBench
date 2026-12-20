@@ -118,3 +118,21 @@ def test_resume_equals_uninterrupted(qwen_tok, tmp_path):
     assert eb.batch == ea.batch == 4
     for n in pa:
         torch.testing.assert_close(pb[n], pa[n], rtol=0, atol=1e-6, msg=n)
+
+
+def test_hide_group_unclipped_equals_plain_path_and_is_ga_invariant(tmp_path):
+    """With a clip that never binds, the separately clipped hide group gives the same update as the plain path
+    (no clip), and GA 1 x bs 4 equals GA 2 x bs 2 (TRL does not divide losses by GA; neither may crypsis)."""
+
+    from .test_tica_recipe import build, lora
+
+    kw = dict(max_steps=1, optim="sgd")
+    runs = {}
+    for name, clip, bs, ga in (("plain", None, 4, 1), ("ga1", 1e9, 4, 1), ("ga2", 1e9, 2, 2)):
+        tr, *_ = build(tmp_path / name, clip=clip, cfg_kw=dict(per_device_train_batch_size=bs,
+                                                               gradient_accumulation_steps=ga, **kw))
+        tr.train()
+        runs[name] = lora(tr.model)
+    for n in runs["plain"]:
+        torch.testing.assert_close(runs["ga1"][n], runs["plain"][n], rtol=1e-4, atol=1e-6, msg=n)
+        torch.testing.assert_close(runs["ga2"][n], runs["ga1"][n], rtol=1e-4, atol=1e-6, msg=n)

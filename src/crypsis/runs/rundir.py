@@ -19,8 +19,10 @@ from ..core.io import read_json, write_json, write_text_atomic
 from . import manifest as prov
 from .writers import append_rows
 
-# resolved-config keys that may change on resume (dotted prefixes)
-RESUME_ALLOWED = ("trainer.args.max_steps", "eval", "record", "perf")
+# resolved-config keys that may change on resume (dotted prefixes): unhashed ones, plus for a train run the step
+# budget and its periodic evals (eval is part of the recipe of an eval run)
+RESUME_ALLOWED = ("record", "perf", "run.tags", "run.notes")
+RESUME_ALLOWED_TRAIN = ("trainer.args.max_steps", "eval")
 STATUSES = ("created", "running", "done", "failed", "preempted")
 
 
@@ -54,8 +56,22 @@ def dict_diff(a: dict, b: dict) -> dict[str, tuple[Any, Any]]:
     return out
 
 
-def _allowed(key: str) -> bool:
-    return any(key == p or key.startswith(p + ".") for p in RESUME_ALLOWED)
+def _allowed(key: str, kind: str | None = None) -> bool:
+    ok = RESUME_ALLOWED + (RESUME_ALLOWED_TRAIN if kind == "train" else ())
+    return any(key == p or key.startswith(p + ".") for p in ok)
+
+
+class SubDir:
+    """A directory with run-directory file naming (``<stem>.s<k>.r<rank>.<ext>``)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.mkdir(parents=True, exist_ok=True)
+
+    def file(self, stem: str, session: int | None = None, rank: int | None = None, ext: str = "jsonl.gz") -> Path:
+        s = "" if session is None else f".s{session}"
+        r = "" if rank is None else f".r{rank}"
+        return self.path / f"{stem}{s}{r}.{ext}"
 
 
 class RunDir:
@@ -78,10 +94,12 @@ class RunDir:
     def evals(self) -> Path:
         return self.path / "evals"
 
-    def file(self, stem: str, session: int | None = None, rank: int | None = None, ext: str = "jsonl.gz") -> Path:
-        s = "" if session is None else f".s{session}"
-        r = "" if rank is None else f".r{rank}"
-        return self.path / f"{stem}{s}{r}.{ext}"
+    file = SubDir.file
+
+    def sub(self, *parts: str) -> SubDir:
+        """A sub-directory (e.g. ``evals/<race>@<step>``) with the same file naming, for a recorder's files."""
+
+        return SubDir(self.path.joinpath(*parts))
 
     # ------------------------------------------------------------------ create / open / resume
     @classmethod
@@ -129,7 +147,8 @@ class RunDir:
         m = rd.manifest
         old = rd.resolved
         diff = dict_diff(old, resolved)
-        bad = [k for k in diff if not _allowed(k)]
+        kind = (old.get("run") or {}).get("kind")
+        bad = [k for k in diff if not _allowed(k, kind)]
         if bad:
             raise RecipeChanged(f"resume of {rd.run_id} refused; changed keys: {bad}")
         if inputs is not None:
@@ -143,7 +162,7 @@ class RunDir:
                   if (new_in.get(k) or {}).get("hash") != (old_in.get(k) or {}).get("hash")}
             if ch:
                 raise RecipeChanged(f"resume of {rd.run_id} refused; input content changed: {sorted(ch)}")
-        hashed_change = any(k.startswith(("trainer.args.max_steps", "eval")) for k in diff)
+        hashed_change = kind == "train" and any(k.startswith(RESUME_ALLOWED_TRAIN) for k in diff)
         if recipe_hash != m["recipe_hash"] and not hashed_change:
             raise RecipeChanged(f"resume of {rd.run_id} refused: recipe hash {recipe_hash[:12]} != "
                                 f"{m['recipe_hash'][:12]} with no allowed key changed")

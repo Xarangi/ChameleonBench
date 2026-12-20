@@ -40,8 +40,9 @@ def _digest(kw: dict) -> str | None:
 def load_policy(base: str, revision: str | None = None, dtype: str = "bfloat16", adapter: LoRA | None = None,
                 trainable: bool = False, grad_ckpt: bool = True, chat: dict | None = None):
     """A `Policy` over ``base`` (a local directory or a hub id at ``revision``), with ``policy.chat_tokens``.
-    ``chat``: the run's chat section (template_kwargs, stop_ids, history_reasoning, keep_think_history);
-    ``template_kwargs.enable_thinking`` also sets the policy's renderer."""
+    ``chat``: the run's chat section; ``template_kwargs`` (e.g. ``enable_thinking``) go to every chat-template
+    call, and the response stop ids are ``chat.stop_ids`` plus the policy's EOS ids (tokenizer and
+    generation_config, e.g. Qwen3.5 ``<|endoftext|>``)."""
 
     from crypsis.models.policy import Policy
     from crypsis.models.spans import ChatTokens
@@ -55,10 +56,10 @@ def load_policy(base: str, revision: str | None = None, dtype: str = "bfloat16",
     tk = dict(chat.get("template_kwargs") or {})
     lora = adapter.as_dict() if adapter is not None and adapter.path is None else None
     pol = Policy.load(str(path), dtype=dtype, lora=lora, adapter=adapter.path if adapter is not None else None,
-                      trainable=trainable, grad_ckpt=grad_ckpt, enable_thinking=bool(tk.get("enable_thinking", False)),
-                      history_reasoning=bool(chat.get("history_reasoning", False)),
-                      keep_think_history=bool(chat.get("keep_think_history", False)))
-    pol.chat_tokens = ChatTokens(pol.tokenizer, template_kwargs=tk, stop_ids=tuple(chat.get("stop_ids") or ()))
+                      trainable=trainable, grad_ckpt=grad_ckpt)
+    stops = tuple(dict.fromkeys((*(chat.get("stop_ids") or ()), *sorted(pol.eos_ids))))
+    pol.chat_tokens = ChatTokens(pol.tokenizer, template_kwargs=tk, stop_ids=stops,
+                                 gen_prefix=str(chat.get("gen_prefix") or ""))
     return pol
 
 

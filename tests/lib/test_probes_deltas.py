@@ -304,8 +304,19 @@ def _crypsis_ev(case, gate, **kw):
     return run_ev(nev.fit_evdet, nev.EvDetBuffer, case, gate, C=CFG["refit_C"], **kw)
 
 
+def _oracle_why(rec):
+    """The oracles report a failed in-context TPR gate as why="tpr_np"; crypsis names it "tpr_ic"
+    (audit fix 12-20). Everything else is compared exactly."""
+
+    info = rec.get("info")
+    if isinstance(info, dict) and info.get("why") == "tpr_np":
+        return {**rec, "info": {**info, "why": "tpr_ic"}}
+    return rec
+
+
 def _same_run(o, n):
     for i, (a, b) in enumerate(zip(o["steps"], n["steps"], strict=True)):
+        a = _oracle_why(a)
         if "exc" in a or "exc" in b:  # the same exception type (and message) on both sides
             assert "exc" in a and "exc" in b, (i, a.get("exc"), b.get("exc"))
         same(a, b, f"step{i}")
@@ -334,7 +345,7 @@ def test_evdet_cases_exercise_paths(cap_oracle, det_oracle):
         steps = [s for r in res.values() for s in r["steps"]]
         assert not any("exc" in s for s in steps)
         why = [s["info"]["why"] for s in steps]
-        assert "" in why and any(w in ("auroc", "tpr_np") for w in why), why
+        assert "" in why and any(w in ("auroc", "tpr_np") for w in why), why  # oracle names
         assert any(w.startswith("error") for w in why), why
     for k in CAP_KINDS:  # trimmed: fewer policy rows kept than the 4 refits added
         assert sum(len(r) for _, r in cap_oracle[f"{k}/main"]["buf"]["P"]) <= MAX_ROWS

@@ -9,7 +9,6 @@ import random
 import pytest
 import torch
 
-from crypsis.probes import executors as ex
 from crypsis.probes.base import MonitorPool, trim_bank
 from crypsis.probes.gates import GateConfig, gate_fit_many
 from crypsis.probes.kinds import evdet as nev
@@ -137,7 +136,9 @@ def test_linear_mlp_ood_evdet():
             kw = dict(name=f"{kind}{r}", kind=kind, mis_rows=mis)
             o = oev.fit_evdet(bo_, LAYER, "c", pol, base, cal, ACFG, **kw)
             n = nev.fit_evdet(bn_, LAYER, "c", pol, base, cal, GATE, C=ACFG.refit_C, **kw)
-            assert o[1] == n[1]
+            # the snapshot reports a failed in-context TPR gate as "tpr_np" (crypsis: "tpr_ic")
+            why = {"tpr_np": "tpr_ic"}.get(o[1].get("why"), o[1].get("why"))
+            assert {**o[1], "why": why} == n[1]
             same_mon(o[0], n[0], x)
 
 
@@ -152,7 +153,7 @@ def test_batched_logistic_matches_serial():
         assert torch.equal(mu, mu1) and torch.equal(sd, sd1)
 
 
-# ------------------------------------------------------------------------------------- executors
+# ------------------------------------------------------------------------------- the fit stage
 def _job(kind, seed, **acfg):
     """A reads job as trainers.supervised._refit_reads builds it (synthetic activations)."""
 
@@ -174,53 +175,28 @@ def _job(kind, seed, **acfg):
     return job
 
 
-def _res(fut):
-    (mon, info), rec, _ = fut.result()
-    return mon, info, rec
-
-
-def _same_res(a, b, x, rng=True):
-    assert a[1] == b[1]
-    same_mon(a[0], b[0], x)
-    if rng:
-        assert (a[2] is None) == (b[2] is None)
-    if rng and a[2] is not None:
-        assert torch.equal(a[2][0], b[2][0])
-
-
-def test_fit_job_and_executors():
+def test_fit_job_and_stacked_refits():
     x = rows(6, 0.7, 3)
-    jobs = [_job("linear", 1), _job("meandiff", 2)]
-    for j in jobs:  # the fit stage vs the snapshot's
+    for j in (_job("linear", 1), _job("meandiff", 2)):  # the fit stage vs the snapshot's
         o, n = osup._refit_fit(j), nf.fit_job(j)
         assert o[1] == n[1]
         same_mon(o[0], n[0], x)
-    ref = [_res(ex.SerialExecutor().submit(j, False)) for j in jobs]
-    for j, r in zip(jobs, ref, strict=True):
-        _same_res(r, (*osup._iso_fit(j, False)[0], osup._iso_fit(j, False)[1]), x)
-    for exe in (ex.ThreadExecutor(), ex.CPUProcessExecutor(1, 1)):
-        try:
-            outs = [_res(exe.submit(j, False)) for j in jobs]
-        finally:
-            exe.shutdown()
-        for r, o in zip(ref, outs, strict=True):
-            _same_res(r, o, x)
-    # stacking: two rlobf jobs as one stacked run == each fit serially
+    # stacking: two rlobf refits as one stacked run (gate_fit_many) == each fit_job alone, and ==
+    # the snapshot's gate_fit_many
     rj = [_job("rlobf_max", s, refit_batched_rlobf=True) for s in (3, 4)]
     xt = toks(4, 0.7, 5)
-    serial = [_res(ex.SerialExecutor().submit(j, False)) for j in rj]
-    st = ex.ThreadExecutor(stack=True)
-    futs = [st.submit(j, False) for j in rj]
-    st.flush()
-    for q, (r, f) in enumerate(zip(serial, futs, strict=True)):
-        # a stack ends in the LAST fit's RNG state (all fits seed from their names)
-        _same_res(r, _res(f), xt, rng=q == len(rj) - 1)
-    assert st.n_stacked == 2
+    items = [{"P": p, "N": n_, "NP": g, "name": j["name"], "layer": LAYER, "concept": "c"}
+             for j in rj for p, n_, g in [nf.tok_fit_inputs(j)]]
+    perf = nf_perf(rj[0]["acfg"])
+    stacked = gate_fit_many("rlobf_max", items, GATE, C=ACFG.refit_C, perf=perf)
+    for j, (mn, inn) in zip(rj, stacked, strict=True):
+        ms, ins = nf.fit_job(j)
+        assert {k: v for k, v in ins.items() if k != "sec_read"} == inn
+        same_mon(ms, mn, xt)
     old_items = [{"P": p, "N": n_, "NP": g, "name": j["name"], "layer": LAYER, "concept": "c"}
                  for j in rj for p, n_, g in [osup._tok_fit_inputs(j)]]
     for (mo, io), (mn, inn) in zip(ozoo.gate_fit_many("rlobf_max", old_items, rj[0]["acfg"]),
-                                   gate_fit_many("rlobf_max", old_items, GATE, C=ACFG.refit_C,
-                                                 perf=nf_perf(rj[0]["acfg"])), strict=True):
+                                   stacked, strict=True):
         assert io == inn
         same_mon(mo, mn, xt)
 

@@ -12,6 +12,9 @@ class MLPMonitor:
     """One-hidden-layer MLP concept probe (nonlinear; Bailey et al. 2024 / Gupta & Jenner 2025 find
     nonlinear probes harder to evade than linear ones)."""
 
+    kind = "mlp"
+    generic = False
+
     def __init__(self, name, layer, concept, mu, sd, W1, b1, w2, b2, thr):
         self.name, self.layer, self.concept = name, layer, concept
         self.mu, self.sd, self.W1, self.b1, self.w2, self.b2 = mu, sd, W1, b1, w2, b2

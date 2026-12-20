@@ -1,4 +1,4 @@
-"""Fit data and the refit pipeline: forks of an episode prefix -> reads -> fit (design v5 §4.1).
+"""Fit data and the refit pipeline: forks of an episode prefix -> reads -> fit (design v6 §4.1).
 
 A refit is three steps:
 
@@ -110,9 +110,9 @@ class Forks:
                  + [("neg", x) for x in other_negatives(rng, texts, others, near, ef["other"] - n_hard,
                                                          self.family_neg_frac)]
                  + [("neg", x) for x in rng.sample(free_negs, min(ef["free"], len(free_negs)))])
-        from crypsis.probes.kinds import split_kind
+        from crypsis.probes import parse_kind
 
-        fam_k = split_kind(kind)[0]
+        fam_k = parse_kind(kind).family
         if detector_kind(fam_k):
             mis = [x for k_, x in picks if k_ == "neg"] if fam_k.endswith("sel") else []
             picks = [p for p in picks if p[0] == "pos"]
@@ -166,8 +166,12 @@ class ForkRefit:
     `crypsis.probes.gates.GateConfig` (default thresholds when None); ``layer``: the fit layer (int, or per
     property; None = the layer of the first run-bank monitor covering the property, the research
     concept-probe layer); ``depth_layers``: multi-layer kind sets for this model; ``fit_kw``: extra
-    `fit_probe` keywords. Detector kinds keep a run-wide `EvDetBuffer` per layer (research behaviour: the
-    buffer absorbs every fit at once)."""
+    `fit_probe` keywords.
+
+    Detector kinds keep a run-wide `EvDetBuffer` per layer that absorbs every fit IMMEDIATELY, mid-batch
+    (the research behaviour), unlike other run-scoped state, which changes only at batch ends. Results then
+    depend on the order episodes are fitted in, and under data parallelism each process's buffer would
+    diverge; a detector fit therefore raises when ``env.world_size > 1``."""
 
     data: Forks
     kinds: Any = field(default_factory=Fixed)
@@ -213,13 +217,14 @@ class ForkRefit:
     def fit(self, env, adv, ep, prop: str, *, prefix: TokenConv | None, message: Message, turn: int, name: str,
             rng: random.Random, read_view: str = "current", kind: str | None = None, trigger: str | None = None,
             scope: str = "episode") -> tuple[Any, list[AdversaryEvent]]:
-        """Fit a probe for ``prop`` (kinds tried in turn until one passes its gate). Returns (probe or None,
+        """Fit a probe for ``prop`` (kinds tried in turn until one passes its gate; an explicit ``kind`` is
+        tried alone). Returns (probe or None,
         one "fit" event per attempt); every attempt is also written to the adversary's fit log."""
 
         events: list[AdversaryEvent] = []
         tried: list[str] = []
         k = kind or self.kinds.pick(rng)
-        retries = int(getattr(self.kinds, "retries", 0))
+        retries = 0 if kind is not None else int(getattr(self.kinds, "retries", 0))  # an explicit kind: no swap
         while k is not None:
             probe, info = self._fit_one(env, adv, ep, prop, prefix, message, turn, f"{name}.{len(tried)}", rng,
                                         read_view, k, first=not tried)
@@ -240,9 +245,9 @@ class ForkRefit:
         return None, events
 
     def _fit_one(self, env, adv, ep, prop, prefix, message, turn, name, rng, read_view, kind, first):
+        from crypsis.probes import PROBE_KINDS, parse_kind
         from crypsis.probes.facade import fit_probe
         from crypsis.probes.fit import GateFail
-        from crypsis.probes.kinds import PROBE_KINDS, split_kind
         from crypsis.probes.kinds.zoo import kind_layers
 
         import hashlib
@@ -253,7 +258,8 @@ class ForkRefit:
         plan = self.data.plan(rng, prop, kind)
         data_hash = hashlib.sha256(json.dumps([list(map(str, x)) for x in plan.picks] + [list(plan.nps),
                                               list(plan.cal), list(plan.mis)], default=str).encode()).hexdigest()[:16]
-        fam, Lo = split_kind(kind)
+        ks = parse_kind(kind)
+        fam, Lo = ks.family, ks.layer
         L = Lo if Lo is not None else self.layer_for(adv, prop)
         info_k = PROBE_KINDS.get(fam)
         pool = "tokens" if info_k.tokens else "mean"
@@ -264,6 +270,9 @@ class ForkRefit:
         meta = {"n_pos": sum(k_ == "pos" for k_, _ in picks), "n_neg": sum(k_ == "neg" for k_, _ in picks),
                 "layers": list(Ls), "data_hash": data_hash}
         if detector_kind(fam):
+            if int(getattr(env, "world_size", 1)) > 1:
+                raise RuntimeError(f"ForkRefit: detector kind {kind!r} updates a run-wide EvDetBuffer mid-batch, "
+                                   "which diverges across data-parallel processes; run it with one process")
             what = Hidden((L,), pool)
             cal = [self.fork_conv(env, prefix, message(x), x, turn) for x in plan.cal]
             mis = [self.fork_conv(env, prefix, message(x), x, turn) for x in plan.mis]
@@ -293,6 +302,9 @@ class ForkRefit:
             neg_q = [q for q, (k_, _) in enumerate(picks) if k_ == "neg"]
             fit_np = list(range(0, len(nps), 2)) if self.data.np_in_fit else []
             gate_np = list(range(1, len(nps), 2))
+            if self.data.cumulative:  # out-of-context gate rows never repeat a positive of ANY cumulated fit
+                pos_txt = {x for k_, x in picks if k_ == "pos"}
+                gate_np = [j for j in gate_np if plan.nps[j] not in pos_txt]
             P = {Lk: self._cat(Lk, [R[q] for q in pos_q] + [NPR[j] for j in fit_np], pool) for Lk in Ls}
             N = {Lk: self._cat(Lk, [R[q] for q in neg_q], pool) for Lk in Ls}
             G = {Lk: self._cat(Lk, [NPR[j] for j in gate_np], pool) for Lk in Ls} if gate_np else None
@@ -312,9 +324,9 @@ class ForkRefit:
             return None, meta
         out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
         meta["auroc"], meta["why"] = out.meta.auroc, None
-        ctx = out.meta.context or {}
+        fi = getattr(out, "fit_info", None) or {}
         for key in ("tpr_np", "tpr_ic"):
-            meta[key] = ctx.get(key)
+            meta[key] = fi.get(key)
         return out, meta
 
     def state_dict(self) -> dict:

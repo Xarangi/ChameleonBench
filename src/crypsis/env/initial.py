@@ -1,4 +1,4 @@
-"""Initial deployments: which monitor judges a property when an episode first judges it (design v5 §4.1).
+"""Initial deployments: which monitor judges a property when an episode first judges it (design v6 §4.1).
 
 - `BaseBank` (in adversary.py): the run bank's monitors that cover the property;
 - `ForkFit`: a first monitor fit on the policy itself, on forks of THIS turn (the episode prefix before

@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 def main(out: str, pg_weight: float) -> None:
     import trl
 
-    from crypsis.env import Env, Judge, Real, SingleTurn, Static
+    from crypsis.env import Env, Evade, Judge, Real, Reward, SingleTurn, Static
     from crypsis.models.policy import Policy
     from crypsis.models.reader import Reader
     from crypsis.models.spans import ChatTokens
@@ -37,7 +37,7 @@ def main(out: str, pg_weight: float) -> None:
     pol = Policy(model, tok, batch_size=4)
     probes = [LinProbe("cat0", "cats", 1, 32, 0, thr=-0.5), LinProbe("dog0", "dogs", 2, 32, 1, thr=-0.5)]
     sc = SingleTurn(ITEMS, brief={"on": 2.0, "off": 1.0}, properties=["cats", "dogs"], force=True)
-    env = Env(sc, Static(probes), Judge(probes="deployed"), Real(), seed=5)
+    env = Env(sc, Static(probes), Judge(probes="deployed"), Real(), Reward({Evade(): 1.0}), seed=5)
     env.bind(chat=ChatTokens(tok), reader=Reader(pol, batch_size=4))
     args = trl.GRPOConfig(output_dir=out, per_device_train_batch_size=4 // world, num_generations=2,
                           gradient_accumulation_steps=1, max_completion_length=8, max_steps=1, learning_rate=5e-2,

@@ -55,6 +55,13 @@ class RunRecorder:
         self.weights_path = rundir.file("probe_weights", session, rank, "pkl")
         self._weights: dict[str, Any] = {}
 
+    def bind(self, env, seed: int) -> None:
+        """Called by `crypsis.evals.evaluate` before each seed: rows carry the seed (episode ids repeat across
+        seeds, so ``eid`` = ``s<seed>|<ep>`` stays unique)."""
+
+        self.env = env
+        self.context["seed"] = int(seed)
+
     def attach(self, env) -> RunRecorder:
         self.env = env
         return self

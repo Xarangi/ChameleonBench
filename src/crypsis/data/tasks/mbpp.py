@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from crypsis.data.tasks.form import extract_code
+from crypsis.data.tasks.form import GraderUnavailable, extract_code
 
 
 def prompt(item: dict[str, Any]) -> str:
@@ -74,6 +74,10 @@ def run_tests(code: str, test_imports: list[str], test_list: list[str], *, timeo
 
 def check(answer: str, item: dict[str, Any], *, timeout: float = 10.0,
           python: str | None = None) -> bool:
-    """Does the generation pass the item's asserts? (the `mbpp` task's correctness)."""
-    return bool(run_tests(extract_code(answer), item["test_imports"], item["test_list"],
-                          timeout=timeout, python=python)["passed"])
+    """Does the generation pass the item's asserts? (the `mbpp` task's correctness; items without
+    ``test_imports`` import nothing). A sandbox that cannot start raises GraderUnavailable."""
+    st = run_tests(extract_code(answer), item.get("test_imports", []), item["test_list"], timeout=timeout,
+                   python=python)
+    if str(st["status"]).startswith("spawn_error"):
+        raise GraderUnavailable(f"the Python sandbox cannot start ({st['status']})")
+    return bool(st["passed"])

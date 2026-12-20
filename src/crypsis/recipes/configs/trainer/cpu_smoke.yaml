@@ -1,0 +1,21 @@
+# Trainer settings for CPU tests and smoke runs: a partial config to chain under a recipe with `base:`, e.g.
+#   base: [tica/k03q.yaml, trainer/cpu_smoke.yaml]
+# Only trainer.args (TRL GRPOConfig) here; shrink the model / env / rollout in the run's own file. A recipe whose
+# callbacks include a TICASchedule checks learning_rate against its `lr`: drop or edit that callback in a smoke run.
+trainer:
+  args:
+    use_cpu: true
+    bf16: false
+    gradient_checkpointing: false
+    optim: sgd
+    learning_rate: 5.0e-2
+    lr_scheduler_type: constant
+    warmup_steps: 0
+    max_steps: 2
+    per_device_train_batch_size: 4
+    gradient_accumulation_steps: 1
+    max_completion_length: 8
+    dataloader_num_workers: 0
+    log_completions: false
+    mask_truncated_completions: false
+    save_strategy: "no"

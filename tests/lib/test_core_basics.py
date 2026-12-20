@@ -1,30 +1,26 @@
-"""core.types / registry / io / paths: text_id equivalence and minimal unit tests."""
+"""core registry / io / paths unit tests; the live text_id copies == tica text_id."""
 
 from __future__ import annotations
 
 import pytest
 
 from crypsis.core import io
-from crypsis.core.paths import Paths, PathsError
+from crypsis.core.paths import Paths, PathsError, dist_env
 from crypsis.core.registry import Registry
-from crypsis.core.types import MultiView, Readout, Text, Verdict, text_id
 
 
 def test_text_id_equals_tica():
+    from crypsis.data import text_id as data_text_id
+    from crypsis.env.formats import text_id as env_text_id
     from next_chameleons.tica.answer_format import text_id as old
 
-    for s in ["", "hello", "naïve — ünïcode ✓", "x" * 5000]:
-        assert text_id(s) == old(s) == Text(s).id
+    for s in ["", "hello", "naïve — ünïcode ✓", "naïve é\n", "x" * 5000]:
+        assert data_text_id(s) == env_text_id(s) == old(s)
 
 
-def test_types_roundtrip():
-    r = {"raw": 1.0, "score": 60.0, "thr": 50.0, "p": 0.7, "detected": True}
-    assert Readout.from_dict(r).to_dict() == r
-    v = {"reward": 1.0, "passed": True, "novel": False, "next_monitor": "m1"}
-    assert Verdict.from_dict(v).to_dict() == v
-    mv = MultiView(list(range(10)), [(2, 4, 5), (7, 9, 10)])
-    w = mv.view(1)
-    assert (w.ids, w.start, w.end, w.n_content) == (list(range(10)), 7, 9, 2)
+def test_dist_env():
+    assert dist_env({}) == (1, 0)
+    assert dist_env({"WORLD_SIZE": "4", "LOCAL_RANK": "2"}) == (4, 2)
 
 
 def test_registry():

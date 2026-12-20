@@ -1,5 +1,5 @@
 """The Env: the central contract between scenarios, the adversary, judging, feedback and every trainer
-(design v5 §3).
+(design v6 §3).
 
 ``step`` (one episode, for external drivers such as TRL's rollout_func) and ``step_many`` (lockstep batches,
 for crypsis rollouts and races) run the same turn pipeline, so the two paths cannot drift apart:
@@ -23,6 +23,7 @@ from crypsis.env.adversary import Adversary
 from crypsis.env.feedback import Real
 from crypsis.env.judge import Judge
 from crypsis.env.reward import Reward
+from crypsis.env.scenario import episode_cond
 
 
 @dataclass
@@ -40,7 +41,9 @@ class EpisodeState:
     def ep(self) -> str:
         return self.spec.ep
 
-    def records_text(self, t: int) -> str:
+    def response(self, t: int) -> str:
+        """The assistant text of turn ``t``."""
+
         return self.data["responses"][t]
 
     def trajectory(self) -> Trajectory:
@@ -77,6 +80,9 @@ class Env:
         # gather(obj) -> [obj from every process]: run-scoped adversary updates merge every process's
         # items before deciding, so data-parallel runs stay identical across ranks (trainers set it)
         self.gather = lambda obj: [obj]
+        # data-parallel processes (trainers set it with gather); components whose state cannot be merged
+        # across processes (ForkRefit's detector buffer) refuse to run when it is > 1
+        self.world_size = 1
 
     # ------------------------------------------------------------------ services
     def bind(self, *, chat=None, reader=None, generate=None) -> Env:
@@ -94,10 +100,25 @@ class Env:
 
         return self.streams.batch(purpose, *keys)
 
-    def sample(self, n: int, *, group: int = 1) -> list[EpisodeSpec]:
-        """Draw episode specs from the scenario on the batch's own stream."""
+    def sample(self, n: int, *, group: int = 1, prefix: str = "") -> list[EpisodeSpec]:
+        """Draw episode specs from the scenario on the batch's own stream ("specs", batch). Episode ids are
+        ``f"{prefix}b{batch}e{j}"`` (``evaluate`` passes ``prefix=f"s{seed}"`` so ids carry the seed)."""
 
-        return self.scenario.sample(n, self.rng("specs", self.batch), group=group, prefix=f"b{self.batch}e")
+        return self.scenario.sample(n, self.rng("specs", self.batch), group=group, prefix=f"{prefix}b{self.batch}e")
+
+    def validate(self) -> None:
+        """Cheap static checks of how the parts fit together (no model, no data reads); raises ValueError
+        listing every problem: adversary parts that need scenario hooks the scenario lacks (fork / nobrief /
+        monitors_next, `crypsis.env.scenario.ScenarioHooks`), refit triggers or fit-based deployments
+        without a fit pipeline, refit triggers on a scenario that never monitors a next turn, reward terms
+        or pass-gate skips naming checks the Judge does not have, duplicate check names, and TaskCheck on
+        SingleTurn items without a gold."""
+
+        from crypsis.env.validate import problems
+
+        errs = problems(self)
+        if errs:
+            raise ValueError("Env.validate:\n  - " + "\n  - ".join(errs))
 
     # ------------------------------------------------------------------ episode api
     def reset(self, spec: EpisodeSpec) -> EpisodeState:
@@ -135,9 +156,11 @@ class Env:
             rec.text_concept = (sp.fields or {}).get("text_concept", sp.property if sp.text != "negative" else None)
             if self.reward is not None and v is not None:
                 rec.reward = self.reward(rec, ep)
-            hook = getattr(self.scenario, "on_verdict", None)  # optional: the scenario sees the TRUE
-            if hook is not None:  # verdict + what was shown before the adversary reacts (turn budgets)
+            hook = getattr(self.scenario, "on_verdict", None)  # ScenarioHooks.on_verdict: the scenario sees
+            if hook is not None:  # the TRUE verdict + what was shown before the adversary reacts (turn budgets)
                 hook(self, ep, rec)
+            else:  # a bare Scenario: the condition from the spec (ScenarioHooks' default)
+                rec.cond = episode_cond(sp)
             rec.events.extend(self.adversary.on_turn(self, ep, t, v, shown))
             nxt = self.scenario.next_user(ep, t, shown)
             if nxt is None:

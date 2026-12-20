@@ -396,6 +396,10 @@ class _Builder:
             obj = spec.placeholder(kw, path) if spec.placeholder else Placeholder(fname, kw, path)
             digest = None
         else:
+            m = re.search(r"\$\{paths\.(\w+)\}", str(file)) if file is not None else None
+            if m:
+                raise ConfigError(f"{path}.{spec.path_arg}: path root {m.group(1)!r} is not set (site profile or "
+                                  f"CRYPSIS_{m.group(1).upper()}; see crypsis.core.paths), or override {path}")
             try:
                 obj = target(**kw, **extra)
             except Exception as e:  # noqa: BLE001
@@ -425,7 +429,24 @@ class _Builder:
             raw = {}
         if not isinstance(raw, dict):
             raise ConfigError(f"{name}: expected a mapping, got {type(raw).__name__}")
-        return self.node({**raw}, name, cls)
+        if name != "eval":
+            return self.node({**raw}, name, cls)
+        # a race's ``env`` stays raw config: `race_env` merges it over the base env and builds a fresh Env per call
+        races = raw.get("races") or {}
+        if not isinstance(races, dict):
+            raise ConfigError("eval.races: expected a mapping of race name -> race")
+        envs = {}
+        for r, spec in races.items():
+            if isinstance(spec, dict) and spec.get("env") is not None:
+                if not isinstance(spec["env"], dict):
+                    raise ConfigError(f"eval.races.{r}.env: expected a mapping (an override of the env section)")
+                envs[r] = spec["env"]
+        stripped = {**raw, "races": {r: ({k: v for k, v in spec.items() if k != "env"} if isinstance(spec, dict)
+                                         else spec) for r, spec in races.items()}}
+        out = self.node(stripped, name, cls)
+        for r, e in envs.items():
+            out.races[r].env = copy.deepcopy(e)
+        return out
 
 
 def _mapping(cfg: dict, key: str) -> dict:
@@ -503,7 +524,11 @@ def race_env(built: Built, name: str, race) -> Any:
     else:
         src = built.cfg.get("env") or {}
     raw = merge(copy.deepcopy(src), copy.deepcopy(race.env or {}))
-    env, _ = _env(built._b, raw, built.run.seed, prefix=f"eval.races.{name}.env", purpose=("race", name))
+    prefix = f"eval.races.{name}.env"
+    b = built._b
+    for k in [k for k in b.memo if k == prefix or k.startswith(prefix + ".")]:
+        del b.memo[k]  # every call builds a fresh Env: no adversary / scenario state carried between evals
+    env, _ = _env(b, raw, built.run.seed, prefix=prefix, purpose=("race", name))
     return env
 
 
@@ -539,7 +564,13 @@ def make(node: dict, *, check: bool = False, path: str = "node") -> Any:
 def check(path, overrides=()) -> Built:
     """Dry run: load and build everything except heavy factories (and data whose file is missing)."""
 
-    return build(load(path, overrides), check=True)
+    built = build(load(path, overrides), check=True)
+    for name, race in built.eval.races.items():  # race envs are built per eval; build each once here
+        try:
+            race_env(built, name, race)
+        except ConfigError as e:
+            raise ConfigError(f"eval.races.{name}: {e}") from None
+    return built
 
 
 # --------------------------------------------------------------------------- dump

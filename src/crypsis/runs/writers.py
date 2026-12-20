@@ -142,7 +142,9 @@ def _event(e) -> dict:
         keys = ("concept", "kind", "trigger", "scope", "attempt", "kept", "why")
     else:
         keys = tuple(k for k, v in d.items() if isinstance(v, (str, int, float, bool)) or v is None)
-    return {"kind": e.kind, "monitor": e.monitor, **{k: d.get(k) for k in keys if k in d}}
+    # the event's own kind stays under "kind"; a detail field named "kind" (the probe kind) becomes "probe_kind"
+    detail = {("probe_kind" if k == "kind" else k): d.get(k) for k in keys if k in d}
+    return {"kind": e.kind, "monitor": e.monitor, **detail}
 
 
 def turn_row(rec, ep, ids: dict[str, Any]) -> tuple[dict, dict]:

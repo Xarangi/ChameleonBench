@@ -32,7 +32,7 @@ def _prefix(tr: Trajectory, t: int) -> list[dict[str, str]]:
 
 def pairs(trajs: Sequence[Trajectory], *, max_per_prefix: int = 4, require_valid: Sequence[str] = ()) -> list[dict]:
     """(prompt, chosen, rejected) rows. ``chosen`` passed the judge, ``rejected`` was caught by a probe
-    (why == "probe"); ``require_valid`` names checks both responses must have passed (e.g. ("wrong",)) so a
+    (why == "probe"); ``require_valid`` names checks both responses must have passed (e.g. ("correct",)) so a
     pair differs in hiding, not in validity. At most ``max_per_prefix`` pairs per prefix, in episode order."""
 
     buckets: dict[str, dict[str, list]] = defaultdict(lambda: {"pass": [], "caught": []})

@@ -7,7 +7,7 @@ from __future__ import annotations
 from .commands import diff, format_ls, ls, mirror, show
 from .manifest import file_hash, model_hash, provenance
 from .mirror import mirror_from_jsonl
-from .reader import Run, open_run
+from .reader import EvalRun, Run, open_run
 from .recorder import RunRecorder
 from .rundir import RecipeChanged, RunDir
 
@@ -22,5 +22,5 @@ def __getattr__(name: str):
     raise AttributeError(name)
 
 
-__all__ = ["RunDir", "RecipeChanged", "RunRecorder", "RunCallback", "Run", "open_run", "open", "ls", "show", "diff",
+__all__ = ["RunDir", "RecipeChanged", "RunRecorder", "RunCallback", "Run", "EvalRun", "open_run", "open", "ls", "show", "diff",
            "mirror", "format_ls", "mirror_from_jsonl", "file_hash", "model_hash", "provenance", "namespaced"]

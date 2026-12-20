@@ -1,6 +1,10 @@
-# k03r: refit on a catch as well as on a pass (research TICA_REFIT_ON_CATCH).
+# k03r: k03q refitting on a catch as well as on a pass (research capfix-rx:configs/tica/final_v4d_k03r_tamia_4b.yaml,
+# run with TICA_REFIT_ON_CATCH=1), with no minimum answer length (adaptive.cap_free_min_chars 0).
 base: k03q.yaml
 run: {name: k03r-4b}
 env:
   adversary:
     refit: [{type: OnPass, p: 1.0}, {type: OnCatch}]
+objective:
+  losses:
+    cap_nll: {term: {forks: {free_min_chars: 0}}}

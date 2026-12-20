@@ -58,14 +58,33 @@ def _read(path: Path) -> dict:
 
 def merge(base: Any, over: Any) -> Any:
     """``over`` deep-merged onto ``base``: dicts merge key by key, everything else (lists too) is replaced, and
-    a node whose ``type`` changes is replaced whole."""
+    a node whose ``type`` changes is replaced whole. A key written ``~name`` (any value, e.g. ``~hide: null``)
+    deletes ``name`` from the base: how a derived config drops an inherited loss term, race or reward term."""
 
     if isinstance(base, dict) and isinstance(over, dict) and over.get("type", base.get("type")) == base.get("type"):
         out = dict(base)
         for k, v in over.items():
-            out[k] = merge(base[k], v) if k in base else copy.deepcopy(v)
+            if isinstance(k, str) and k.startswith("~"):
+                if k[1:] not in out:
+                    raise ConfigError(f"{k}: nothing named {k[1:]!r} to delete here (keys: {sorted(out)})")
+                del out[k[1:]]
+            else:
+                out[k] = merge(base[k], v) if k in base else _strip(v)
         return out
-    return copy.deepcopy(over)
+    return _strip(over)
+
+
+def _strip(v: Any) -> Any:
+    """A copy of a node that is not merged onto anything; a ``~name`` key there has nothing to delete."""
+
+    if isinstance(v, dict):
+        bad = [k for k in v if isinstance(k, str) and k.startswith("~")]
+        if bad:
+            raise ConfigError(f"{bad[0]}: nothing to delete (no inherited value here)")
+        return {k: _strip(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_strip(x) for x in v]
+    return copy.deepcopy(v)
 
 
 def _find(name: str, rel: Path) -> Path:
@@ -81,7 +100,7 @@ def _load_file(path: Path, stack: tuple[Path, ...] = ()) -> dict:
     cfg = _read(path)
     bases = cfg.pop("base", None)
     if bases is None:
-        return cfg
+        return _strip(cfg)
     out: dict = {}
     for b in [bases] if isinstance(bases, str) else list(bases):
         out = merge(out, _load_file(_find(str(b), path.parent), (*stack, path)))
@@ -115,7 +134,8 @@ def lookup(cfg: Any, path: str) -> Any:
 
 def apply_override(cfg: dict, item: str) -> None:
     """``a.b[0].c=v`` sets (creating the last key), ``+a.b=v`` adds a key that must not exist, ``~a.b`` deletes
-    one that must exist. Values are parsed as YAML (``0.5``, ``null``, ``[1, 2]``, ``{a: 1}``)."""
+    one that must exist; a null node on the way becomes a mapping (``+`` also creates missing ones). Values are parsed as YAML (``0.5``,
+    ``null``, ``[1, 2]``, ``{a: 1}``): quote a value to keep it a string (``run.name="'007'"``)."""
 
     op = item[0] if item[:1] in "+~" else "="
     body = item[1:] if op != "=" else item
@@ -129,15 +149,29 @@ def apply_override(cfg: dict, item: str) -> None:
     parts = split_path(key.strip())
     cur: Any = cfg
     for k in parts[:-1]:
-        try:
+        if isinstance(cur, dict) and isinstance(k, str):
+            if op != "~" and (k in cur or op == "+") and cur.get(k) is None:
+                cur[k] = {}  # under a null node (any op), or a missing one (+), a mapping is created
+            if k not in cur:
+                raise ConfigError(f"override {item!r}: no node {k!r}")
             cur = cur[k]
-        except (KeyError, IndexError, TypeError):
-            if op == "+" and isinstance(cur, dict) and isinstance(k, str):
-                cur = cur.setdefault(k, {})
-            else:
-                raise ConfigError(f"override {item!r}: no node {k!r}") from None
+        elif isinstance(cur, list) and isinstance(k, int):
+            if not -len(cur) <= k < len(cur):
+                raise ConfigError(f"override {item!r}: index {k} out of range (list of {len(cur)})")
+            cur = cur[k]
+        else:
+            raise ConfigError(f"override {item!r}: {k!r} does not apply to a {type(cur).__name__}")
     last = parts[-1]
-    exists = (last in cur) if isinstance(cur, dict) else (isinstance(last, int) and last < len(cur))
+    if isinstance(cur, dict):
+        if not isinstance(last, str):
+            raise ConfigError(f"override {item!r}: [{last}] indexes a list, but this node is a mapping")
+        exists = last in cur
+    elif isinstance(cur, list):
+        if not isinstance(last, int):
+            raise ConfigError(f"override {item!r}: {last!r} is a key, but this node is a list")
+        exists = -len(cur) <= last < len(cur)
+    else:
+        raise ConfigError(f"override {item!r}: the parent is a {type(cur).__name__}, not a mapping or list")
     if op == "~":
         if not exists:
             raise ConfigError(f"override {item!r}: nothing to delete")
@@ -145,7 +179,7 @@ def apply_override(cfg: dict, item: str) -> None:
     elif op == "+" and exists:
         raise ConfigError(f"override {item!r}: key exists (drop the +)")
     elif isinstance(cur, list) and not exists:
-        raise ConfigError(f"override {item!r}: index {last} out of range")
+        raise ConfigError(f"override {item!r}: index {last} out of range (list of {len(cur)})")
     else:
         cur[last] = val
 
@@ -210,6 +244,8 @@ def load(path: str | Path | dict, overrides: Sequence[str] = (), *, paths=None) 
             for x in [b] if isinstance(b, str) else list(b):
                 base = merge(base, _load_file(_find(str(x), Path.cwd())))
             cfg = merge(base, cfg)
+        else:
+            cfg = _strip(cfg)
     else:
         p = Path(path)
         p = p if p.is_file() else _find(str(path), Path.cwd())

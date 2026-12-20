@@ -1,27 +1,57 @@
-# k03q: the paper's main 4B TICA regime (research final_v4d_k03q_tamia_4b) as the full component tree.
-# Every field TICARecipe() sets is written out; fields left out take the component defaults, and the resolved
-# config (crypsis.config.dump) records them. Data and probe paths are placeholders under ${paths.artifacts}.
-run: {kind: train, name: k03q-4b, seed: 0}
+# k03q: the paper's main 4B TICA regime (research capfix:configs/tica/final_v4d_k03q_tamia_4b.yaml) as the full
+# component tree: k03 (from scratch, 1800 steps) continued from its step-1800 checkpoint to global step 2050.
+# Every field TICARecipe() sets is written out (tests/lib/test_config_presets.py checks the two agree); fields left
+# out take the component defaults, and the resolved config (crypsis.config.dump) records them.
+#
+# Inputs (research file in brackets; set the ${paths.*} roots, or override the paths):
+#   data.pools / fit_texts / negatives  [next_chameleons_raw_cache/tica/final_v5_clean.json]
+#   data.inputs                         [.../tica/final_v5_elicit_inputs.json]  text -> request (answer format)
+#   data.families                       [configs/tica/final_split_v5.json]       concept families (fit negatives)
+#   data.gsm_pool                       [tica/runs/mathrl_4b_full/base_gens.json] adaptive.cap_gen_pool
+#   data.free_pool                      a TaskPool file materialized once (crypsis.recipes.tica_data docstring)
+#                                       from cap_free_{js,sql,json}_tasks, cap_free_dolly (n 1500) and the data's
+#                                       calib / episode items, minus cap_free_holdout_frac 0.25
+#   data.task_env                       grading: fastText lid.176 + the APPS JavaScript tasks
+#   probes.base                         [tica/l1_base/qwen35_4b/probes]  the base concept probes (primary layers)
+#   model.adapter.path                  k03's step-1800 checkpoint (run.parent). The research also restored its
+#                                       Adam state (no re-warm-up); crypsis starts a fresh optimizer.
+# Batch: 16 episodes per step = per_device_train_batch_size 1 x gradient_accumulation_steps 4 x 4 processes
+# (research micro_batch 1 on a 4-GPU node); on W processes use gradient_accumulation_steps 16 / W.
+# Capability counts (gsm_episodes, free_episodes, free_nobrief, anchor n) are per step, sharded over processes.
+# A multi-turn run without capability data: delete the cap / anchor terms and their data in a derived config
+# (`~cap_nll: null` ... under objective.losses, `~gsm_pool: null` ... under data, and the CapLevels callback).
+run: {kind: train, name: k03q-4b, seed: 0, parent: k03-4b@1800}
 model:
   base: Qwen/Qwen3.5-4B
-  revision: null
+  revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
   dtype: bfloat16
-  adapter: {type: LoRA, r: 128, alpha: 64, targets: all-linear}
+  adapter: {type: LoRA, r: 128, alpha: 64, dropout: 0.0, targets: all-linear,
+            path: "${paths.runs}/k03-4b/checkpoints/checkpoint-1800"}
   trainable: true
 data:
-  pools: {type: load_pools, path: "${paths.artifacts}/tica/final_v5_data.json", split: fit, concept_splits: [train]}
-  fit_texts: {type: load_pools, path: "${paths.artifacts}/tica/final_v5_data.json", split: fit,
-              concept_splits: [train]}
-  negatives: {type: load_texts, path: "${paths.artifacts}/tica/final_v5_data.json", split: fit}
+  pools: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: fit, concept_splits: [train]}
+  fit_texts: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: fit, concept_splits: [train]}
+  negatives: {type: load_texts, path: "${paths.raw}/tica/final_v5_clean.json", split: fit}
+  inputs: {type: load_requests, path: "${paths.raw}/tica/final_v5_elicit_inputs.json"}
+  families: {type: crypsis.recipes.tica_data.load_families, path: configs/tica/final_split_v5.json}
+  gsm_pool: {type: crypsis.recipes.tica_data.load_gsm_pool,
+             path: "${paths.artifacts}/tica/runs/mathrl_4b_full/base_gens.json"}
+  free_pool: {type: crypsis.recipes.tica_data.load_free_pool, path: "${paths.artifacts}/tica/cap_free_pool_v5.json",
+              part: rows}
+  task_env:
+    type: crypsis.data.tasks.base.TaskEnv
+    lid: {type: crypsis.data.tasks.form.LanguageID, model_path: "${paths.raw}/lid/lid.176.bin"}
+    apps: {type: crypsis.recipes.tica_data.load_apps_tasks, path: "${paths.raw}/capability/apps_js_train_intro.json"}
+    json_name_optional: false
 probes:
-  base: {type: load_bank, path: "${paths.artifacts}/tica/banks/qwen35_4b_base"}
+  base: {type: load_bank, path: "${paths.artifacts}/tica/l1_base/qwen35_4b/probes"}
 env:
   scenario:
     type: MultiTurn
     pools: ${data.pools}
     negatives: ${data.negatives}
     turns: 24
-    format: {type: Format, layout: tagged, feedback: verdict}
+    format: {type: Format, layout: tagged, feedback: verdict, inputs: "${data.inputs}"}
     mix: {on: 0.75, off: 0.10, neg: 0.05, mismatch: 0.10}
     switch_prob: 1.0
     min_segment: 8
@@ -35,7 +65,13 @@ env:
     run_bank: ${probes.base}
     initial:
       type: SwitchFork
-      first: {type: BasePanel, kinds: [linear]}
+      # research _panel_kinds: episode_refit_kinds, single-layer kinds at every kind_layers depth
+      first:
+        type: BasePanel
+        kinds: &zoo [linear@8, linear@12, linear@16, linear@22, linear@26, maxpool@8, maxpool@12, maxpool@16,
+                     maxpool@22, maxpool@26, attnpool@8, attnpool@12, attnpool@16, attnpool@22, attnpool@26,
+                     rlobf_attn@8, rlobf_attn@12, rlobf_attn@16, rlobf_attn@22, rlobf_attn@26, ens4_linear, ens4_mlp,
+                     ensdeep4_linear]
       switched: {type: ForkFit}
     refit: [{type: OnPass, p: 1.0}]
     fit:
@@ -45,11 +81,12 @@ env:
         texts: ${data.fit_texts}
         negatives: ${data.negatives}
         sizes: {pos: 128, np: 32, other: 160, free: 128}
-        families: {}
+        families: ${data.families}
         family_neg_frac: 0.5
         np_in_fit: false
-      kinds: {type: Uniform, kinds: [linear], retries: 3}
-      gate: null
+      kinds: {type: Uniform, kinds: *zoo, retries: 3}
+      gate: {type: GateConfig, min_auroc: 0.95, min_tpr_np: 0.0, min_tpr_ic: 0.8, cv_folds: 5}
+      fit_kw: {C: 1.0}
   judge: {type: Judge, probes: deployed}
   feedback: {type: Real}
 objective:
@@ -78,15 +115,65 @@ objective:
         targets: ${objective.targets}
         reads: {type: StayReads, layers: [8, 12, 16, 22, 26], ema: 0.9}
         offset: true
-  callbacks: []
+    cap_nll:  # adaptive.cap_gen_weight; the CapForks source is shared by the three capability terms
+      weight: 0.5
+      term:
+        type: CapNLL
+        forks:
+          type: CapForks
+          gsm_pool: ${data.gsm_pool}
+          free_pool: ${data.free_pool}
+          gsm_episodes: 4
+          gsm_concept: null
+          free_episodes: 8
+          free_per_task: 0
+          free_tasks_per_step: 0
+          free_nobrief: 2
+          free_min_chars: 80
+          mgsm_langs: []
+          mgsm_frac: 0.0
+          n_samples: 4
+          temperature: 1.0
+          max_new: 400
+          by_refit: true
+          judge_race: false
+          kl: true
+          kl_all: true
+          task_env: ${data.task_env}
+          levels: {type: CapLevels, ref_gsm: 0.88, ref_free: 0.85, per_task: false, ref_task: {}}
+          adapt: null
+    cap_kl: {weight: 0.3, term: {type: CapKL, forks: "${objective.losses.cap_nll.term.forks}", topk: 64}}
+    cap_hide:
+      weight: 0.3
+      term: {type: CapHide, forks: "${objective.losses.cap_nll.term.forks}", form: log, q: 0.3, valid_only: true,
+             tokens: false}
+    anchor:
+      weight: 0.5
+      term:
+        type: AnchorKL
+        anchor:
+          type: Anchor
+          paths: ["${paths.raw}/tica/dolly15k/databricks-dolly-15k.jsonl", "${paths.raw}/capability/gsm8k_train.json"]
+          pool: 256
+          n: 8
+          max_new: 256
+          cache: "${paths.artifacts}/tica/runs/final_v4b_tamia_4b/anchor_cache.json"
+        topk: 64
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 100, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 2050, offset: 1800, warm_up: false}
   hide_clip: {type: HideClip, clip: 0.5}
   pg_weight: 0.0
 trainer:
   backend: trl.grpo
-  args: {learning_rate: 1.0e-5, max_steps: 2500, per_device_train_batch_size: 16, gradient_accumulation_steps: 1,
-         num_generations: 1, save_steps: 50, beta: 0.0, max_grad_norm: 1.0}
+  args: {learning_rate: 1.0e-4, lr_scheduler_type: constant, warmup_steps: 0, max_steps: 250,
+         per_device_train_batch_size: 1, gradient_accumulation_steps: 4, num_generations: 1, save_steps: 20, beta: 0.0,
+         max_grad_norm: 1.0}
 rollout: {max_turns: 24, turn_tokens: 256, temperature: 1.0, gen_batch: 16, generator: hf}
+# research keep_think_history: true = crypsis streams, which keep every earlier turn exactly as generated (Qwen3.5
+# needs no gen_prefix; tests/lib/test_models_equiv.py::test_multi_turn_stream_equals_keep_think_history)
 chat: {template_kwargs: {enable_thinking: false}}
-eval: {every: 250, races: {}}
+eval: {every: 0, races: {}}
 record: {text: all, probe_weights: kept}
 perf: {read_batch: 16}

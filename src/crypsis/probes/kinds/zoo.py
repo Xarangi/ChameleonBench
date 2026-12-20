@@ -11,19 +11,15 @@ pickled monitors (panel cache) unpickle into these classes (crypsis.probes.cache
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 
 import torch
 
 from crypsis.probes.base import ScalarMonitor as _Mon
-from crypsis.probes.fit import (
-    auroc,
-    fit_logistic,
-    fit_logistic_many,
-    name_generator,
-    quantile_threshold,
-)
+from crypsis.probes.fit import auroc, lr_in_z, lr_in_z_many, name_generator, quantile_threshold
+from crypsis.probes.kinds.spec import split_kind
 
 TOKEN_KINDS = ("maxpool", "rollmax", "attnpool")
 LIT_TOKEN_KINDS = ("rlobf_attn", "rlobf_attn_max", "rlobf_max", "gdm_rollattn",  # see bottom
@@ -52,14 +48,22 @@ ZOO_KINDS = ("meandiff", *TOKEN_KINDS, *ENS_KINDS, *LIT_TOKEN_KINDS, *TOKENS_ENS
 TOPK_FRAC, ROLL_WIN, ATTN_HEADS, STEPS = 0.05, 10, 4, 300
 
 
-def split_kind(kind: str) -> tuple[str, int | None]:
-    """"linear@22" -> ("linear", 22): any single-layer kind placed at an explicit layer (the FINAL
-    v2 depth axis); a plain kind -> (kind, None) = the concept's primary layer."""
+@contextlib.contextmanager
+def _init_rng(seed: int):
+    """Module inits drawn from torch's CPU RNG seeded with `seed` (the snapshot's
+    torch.manual_seed(seed) before each constructor), the global RNG state restored afterwards so
+    a fit never disturbs the caller's RNG. Modules are constructed on the CPU, then moved."""
 
-    if "@" in kind:
-        base, L = kind.split("@", 1)
-        return base, int(L)
-    return kind, None
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(int(seed))
+        yield
+
+
+def _freeze(net):
+    """A fitted probe net as a frozen monitor: eval mode, no parameter grads (gradients still flow
+    to the activations it scores, for the hide losses)."""
+
+    return net.eval().requires_grad_(False)
 
 
 def kind_layers(kind: str, layer: int, depth_layers: dict | None = None) -> list[int]:
@@ -80,6 +84,8 @@ def kind_layers(kind: str, layer: int, depth_layers: dict | None = None) -> list
 
 
 class MeanDiffMonitor(_Mon):
+    kind = "meandiff"
+
     def __init__(self, name, layer, concept, w, thr=0.0):
         self.name, self.layer, self.concept, self.w, self.thr = name, layer, concept, w, thr
 
@@ -150,6 +156,7 @@ def _attn(X, M, Q, W, b):
 
 
 class AttnPoolMonitor(_Mon):
+    kind = "attnpool"
     needs_tokens = True
 
     def __init__(self, name, layer, concept, mu, sd, Q, W, b, thr=0.0):
@@ -169,12 +176,15 @@ class AttnPoolMonitor(_Mon):
 
 class EnsembleMonitor(_Mon):
     """Mean over layers of per-layer sigmoid scores (Bailey / NC / Atlas). logits() takes
-    {layer: [n, d]} for every layer in layers_used."""
+    {layer: [n, d]} for every layer in layers_used. `kind` is the ENS_KINDS family it was fit as
+    (monitors pickled before crypsis recorded it lack the attribute: facade.kind_of infers it)."""
 
-    def __init__(self, name, layer, concept, parts, thr=0.0, agg="mean"):
+    def __init__(self, name, layer, concept, parts, thr=0.0, agg="mean", kind=None):
         self.name, self.layer, self.concept, self.parts, self.thr = name, layer, concept, parts, thr
         self.layers_used = [p[0] for p in parts]
         self.agg = agg  # "mean" (Bailey / NC) or "median" (majority vote, spread5)
+        if kind is not None:
+            self.kind = kind
 
     @staticmethod
     def _score(part, x):
@@ -191,19 +201,13 @@ class EnsembleMonitor(_Mon):
         parts = [(p[0], p[1], *[v.to(device) if torch.is_tensor(v) else v for v in p[2:]])
                  for p in self.parts]
         return self._keep(EnsembleMonitor(self.name, self.layer, self.concept, parts, self.thr,
-                                          getattr(self, "agg", "mean")))
+                                          getattr(self, "agg", "mean"),
+                                          getattr(self, "kind", None)))
 
 
 def _tok_stats(toks):
     x = torch.cat([t.float() for t in toks])
     return x.mean(0), x.std(0, unbiased=False) + 1e-6
-
-
-def _lr_in_z(z, y, C):
-    """Logistic regression on already-standardised rows z, returned as (w, b) acting on z."""
-
-    w0, b0, mu0, sd0 = fit_logistic(z, y, C)
-    return (w0 / sd0).float(), float(b0 - ((mu0 / sd0) @ w0))
 
 
 def _train(params, loss_fn, steps=STEPS, lr=1e-3):
@@ -244,18 +248,18 @@ def fit_kind(kind, P, N, *, name, layer, concept, C, g, device="cpu", rlobf_prep
             mu, sd = x.mean(0), x.std(0, unbiased=False) + 1e-6
             z = (x - mu) / sd
             if kind.endswith("_linear"):
-                w, b = _lr_in_z(z, y.cpu(), C)
+                w, b = lr_in_z(z, y.cpu(), C)
                 parts.append((L, "linear", mu, sd, w.to(device), torch.tensor(b, device=device),
                               None, None))
             else:
                 parts.append((L, "mlp", mu, sd, *_fit_mlp(z, y, g)))
         return EnsembleMonitor(name, layer, concept, parts,
-                               agg="median" if kind.startswith("spread5") else "mean")
+                               agg="median" if kind.startswith("spread5") else "mean", kind=kind)
     if kind in LIT_KINDS:
         return fit_lit(kind, P, N, name=name, layer=layer, concept=concept, g=g, device=device,
                        prepad=rlobf_prepad)
     if kind in MCK_KINDS:
-        return McKMonitor(kind, name, layer, concept, _fit_mck(kind, P, N, g, device).eval())
+        return McKMonitor(kind, name, layer, concept, _fit_mck(kind, P, N, g, device))
     if kind in TOKENS_ENS_KINDS:
         lins = _fit_tokens_ens(kind, P, N, g, device, layers)
         return TokensEnsMonitor(kind, name, layer, concept, lins)
@@ -269,7 +273,7 @@ def fit_kind(kind, P, N, *, name, layer, concept, C, g, device="cpu", rlobf_prep
     pw = torch.tensor(len(N) / max(1, len(P)), device=device)
     if kind == "attnpool":
         zbar = (X * M[..., None]).sum(1) / M.sum(1, keepdim=True)
-        w0, b0 = _lr_in_z(zbar, y.cpu(), C)
+        w0, b0 = lr_in_z(zbar, y.cpu(), C)
         K = ATTN_HEADS
         Q = (torch.randn(K, X.shape[2], generator=g) * 1e-2).to(device).requires_grad_()
         W = (w0.to(device)[None].repeat(K, 1) / K).requires_grad_()
@@ -285,7 +289,7 @@ def fit_kind(kind, P, N, *, name, layer, concept, C, g, device="cpu", rlobf_prep
         idx = idx[torch.randperm(len(idx), generator=g)[:16]]
         rows.append(X[i, idx.to(X.device)])
         ys += [float(y[i])] * len(idx)
-    w0, b0 = _lr_in_z(torch.cat(rows), torch.tensor(ys), C)
+    w0, b0 = lr_in_z(torch.cat(rows), torch.tensor(ys), C)
     w = w0.to(device).requires_grad_()
     b = torch.tensor(b0, device=device, requires_grad=True)
     _train([w, b], lambda: bce(_pool(kind, X @ w + b, M, train=True), y, pos_weight=pw))
@@ -344,14 +348,7 @@ def _fit_ens_many(kind, P, N, keeps, *, name, layer, concept, C, g, device, laye
         parts[f].append((L, "mlp", mus[q], sds[q], W1[q].detach(), b1[q].detach(),
                          w2[q].detach(), b2[q].detach()))
     agg = "median" if kind.startswith("spread5") else "mean"
-    return [EnsembleMonitor(name, layer, concept, p, agg=agg) for p in parts]
-
-
-def _lr_in_z_many(zs, ys, C):
-    """_lr_in_z for several problems via fit_logistic_many (refit_batched_logistic, 10-20)."""
-
-    return [((w0 / sd0).float(), float(b0 - ((mu0 / sd0) @ w0)))
-            for w0, b0, mu0, sd0 in fit_logistic_many(zs, ys, C)]
+    return [EnsembleMonitor(name, layer, concept, p, agg=agg, kind=kind) for p in parts]
 
 
 def _fit_ens_lin_many(kind, P, N, keeps, *, name, layer, concept, C, device, layers=None):
@@ -373,11 +370,11 @@ def _fit_ens_lin_many(kind, P, N, keeps, *, name, layer, concept, C, device, lay
             ys.append(y.cpu())
             meta.append((f, L, mu, sd))
     parts = [[] for _ in keeps]
-    for (f, L, mu, sd), (w, b) in zip(meta, _lr_in_z_many(zs, ys, C), strict=True):
+    for (f, L, mu, sd), (w, b) in zip(meta, lr_in_z_many(zs, ys, C), strict=True):
         parts[f].append((L, "linear", mu, sd, w.to(device), torch.tensor(b, device=device),
                          None, None))
     agg = "median" if kind.startswith("spread5") else "mean"
-    return [EnsembleMonitor(name, layer, concept, p, agg=agg) for p in parts]
+    return [EnsembleMonitor(name, layer, concept, p, agg=agg, kind=kind) for p in parts]
 
 
 def _fit_tok_many(kind, P, N, keeps, *, name, layer, concept, C, g, device, batched_lr=False):
@@ -417,8 +414,8 @@ def _fit_tok_many(kind, P, N, keeps, *, name, layer, concept, C, g, device, batc
         fits.append([sel.to(device), mu, sd, pw, lr_in, Q])
     # the logistic inits: one at a time (as fit_kind) or one batched Newton solve (g draws above
     # are unaffected: the solves draw nothing)
-    sols = (_lr_in_z_many([f[4][0] for f in fits], [f[4][1] for f in fits], C) if batched_lr
-            else [_lr_in_z(f[4][0], f[4][1], C) for f in fits])
+    sols = (lr_in_z_many([f[4][0] for f in fits], [f[4][1] for f in fits], C) if batched_lr
+            else [lr_in_z(f[4][0], f[4][1], C) for f in fits])
     for f, (w0, b0) in zip(fits, sols, strict=True):
         f[4] = ((f[5].to(device), w0.to(device)[None].repeat(ATTN_HEADS, 1) / ATTN_HEADS, b0)
                 if kind == "attnpool" else (w0.to(device), b0))
@@ -529,99 +526,49 @@ def _log_fpr_split(info, sn, gate):
         info.update(fpr_split(sn, gate.fpr))
 
 
-def gate_fit(kind, P, N, NP, gate, *, name, layer, concept, device="cpu", C=0.01, perf=None,
-             seed=None, layers=None):
-    """Fit + gate a zoo probe: 30% of negatives held out (AUROC + the gate.fpr threshold),
-    positives scored out-of-fold by k-fold CV, final probe on all positives, the out-of-context TPR
-    bar on NP. gate: GateConfig; perf: FitPerf (speed only). Returns (monitor or None, info)."""
+def _holdout_negatives(N, g):
+    """gate_fit's negative split: 30% (>= 1) of N held out for AUROC + threshold -> (Nf, Nh, nh)."""
 
-    from crypsis.probes.gates import FitPerf
-
-    perf = perf or FitPerf()
-    g = name_generator(name, seed)
-    k = max(2, gate.cv_folds or 5)
-    P, N, NP = (_to(x, device) for x in (P, N, NP))  # ONE host->device copy for all CV fits
     nN = _n(N)
     nperm = torch.randperm(nN, generator=g)
     nh = max(1, round(nN * 0.3))
-    Nf, Nh = _take(N, nperm[nh:]), _take(N, nperm[:nh])
-    info = {"kind": kind, "n_pos": _n(P), "n_neg": nN}
-    try:
-        perm = torch.randperm(_n(P), generator=g)
-        wins, pairs = 0.0, 0
-        hit, tot = 0, 0  # out-of-fold positives above each fold's own threshold (tpr_ic)
-        if kind == "gdm_rollattn":  # the k CV folds + the final fit as ONE vectorised training
-            outs = [perm[j::k] for j in range(k)]
-            keeps = []
-            for out in outs:
-                keep = torch.ones(_n(P), dtype=torch.bool)
-                keep[out] = False
-                keeps.append(keep)
-            dev = torch.device(device) if not isinstance(device, torch.device) else device
-            nets = _fit_gdm_many(P, Nf, g, dev, [*keeps, torch.ones(_n(P), dtype=torch.bool)])
-            mons = [LitTokenMonitor(kind, name, layer, concept, n_.eval()) for n_ in nets]
-            for out, mj in zip(outs, mons[:-1], strict=True):
-                sp_j, sn_j = mj.logits(_take(P, out)).detach().cpu(), mj.logits(Nh).detach().cpu()
-                a_j = auroc(sp_j, sn_j)
-                wins += a_j * len(out) * nh
-                pairs += len(out) * nh
-                hit, tot = _ic_hits(sp_j, sn_j, gate, hit, tot)
-            k = 0  # folds done
-        tok_batch = kind in TOKEN_KINDS and perf.batched_fits
-        blr = perf.batched_logistic
-        lin_batch = kind in ENS_KINDS and kind.endswith("_linear") and blr
-        rlobf_batch = kind in RLOBF_KINDS and perf.batched_rlobf
-        if tok_batch or lin_batch or rlobf_batch or (
-                kind in ENS_KINDS and kind.endswith("_mlp")
-                and perf.batched_fits):
-            outs = [perm[j::k] for j in range(k)]
-            keeps = []
-            for out in outs:
-                keep = torch.ones(_n(P), dtype=torch.bool)
-                keep[out] = False
-                keeps.append(keep)
-            keeps.append(torch.ones(_n(P), dtype=torch.bool))
-            kw = dict(name=name, layer=layer, concept=concept, C=C, device=device)
-            lkw = dict(layers=layers) if layers is not None else {}
-            if rlobf_batch:
-                dev = torch.device(device) if not isinstance(device, torch.device) else device
-                mons = [LitTokenMonitor(kind, name, layer, concept, n_)
-                        for n_ in _fit_rlobf_many(kind, P, Nf, keeps, g, dev)]
-            elif lin_batch:
-                mons = _fit_ens_lin_many(kind, P, Nf, keeps, **kw, **lkw)
-            elif tok_batch:
-                mons = _fit_tok_many(kind, P, Nf, keeps, g=g, batched_lr=blr, **kw)
-            else:
-                mons = _fit_ens_many(kind, P, Nf, keeps, g=g, **kw, **lkw)
-            for out, mj in zip(outs, mons[:-1], strict=True):
-                sp_j, sn_j = mj.logits(_take(P, out)).detach().cpu(), mj.logits(Nh).detach().cpu()
-                a_j = auroc(sp_j, sn_j)
-                wins += a_j * len(out) * nh
-                pairs += len(out) * nh
-                hit, tot = _ic_hits(sp_j, sn_j, gate, hit, tot)
-            k = 0  # folds done
-        for j in range(k):
-            out = perm[j::k]
-            keep = torch.ones(_n(P), dtype=torch.bool)
-            keep[out] = False
-            mj = fit_kind(kind, _take(P, keep.nonzero().flatten()), Nf, name=name, layer=layer,
-                          concept=concept, C=C, g=g, device=device,
-                          rlobf_prepad=perf.rlobf_prepad, layers=layers)
-            sp_j, sn_j = mj.logits(_take(P, out)).detach().cpu(), mj.logits(Nh).detach().cpu()
-            a_j = auroc(sp_j, sn_j)
-            wins += a_j * len(out) * nh
-            pairs += len(out) * nh
-            hit, tot = _ic_hits(sp_j, sn_j, gate, hit, tot)
-        au = wins / pairs
-        done = kind == "gdm_rollattn" or lin_batch or rlobf_batch or (
-            perf.batched_fits and (
-                kind in TOKEN_KINDS or (kind in ENS_KINDS and kind.endswith("_mlp"))))
-        mon = mons[-1] if done else fit_kind(
-            kind, P, Nf, name=name, layer=layer, concept=concept, C=C, g=g,
-            device=device, rlobf_prepad=perf.rlobf_prepad, layers=layers)
-    except RuntimeError as e:  # e.g. a logistic fit that does not converge
-        info["error"] = str(e)[:200]
-        return None, info
+    return _take(N, nperm[nh:]), _take(N, nperm[:nh]), nh
+
+
+def _fold_masks(perm, k: int, n: int):
+    """k CV folds over n positives: the out-of-fold index sets perm[j::k] and the bool keep masks
+    (True = fit row) of the fold fits."""
+
+    outs = [perm[j::k] for j in range(k)]
+    keeps = []
+    for out in outs:
+        keep = torch.ones(n, dtype=torch.bool)
+        keep[out] = False
+        keeps.append(keep)
+    return outs, keeps
+
+
+def _score_folds(acc, mons, outs, P, Nh, nh, gate):
+    """Score each fold monitor on its out-of-fold positives vs the held-out negatives and add to
+    acc = [wins, pairs, hit, tot]: the pair-weighted out-of-fold AUROC and the tpr_ic hits at each
+    fold's own gate.fpr threshold (_ic_hits)."""
+
+    for out, mj in zip(outs, mons, strict=True):
+        sp_j, sn_j = mj.logits(_take(P, out)).detach().cpu(), mj.logits(Nh).detach().cpu()
+        a_j = auroc(sp_j, sn_j)
+        acc[0] += a_j * len(out) * nh
+        acc[1] += len(out) * nh
+        acc[2], acc[3] = _ic_hits(sp_j, sn_j, gate, acc[2], acc[3])
+    return acc
+
+
+def _calibrate_and_gate(mon, acc, Nh, NP, gate, info):
+    """The final monitor's calibration (thr = 1 - fpr quantile of the held-out negatives, scale_ =
+    their SD floored at 1e-3) and the gate (CV AUROC, out-of-context TPR on NP, in-context TPR if
+    gate.min_tpr_ic > 0). Returns (monitor or None, info)."""
+
+    wins, pairs, hit, tot = acc
+    au = wins / pairs
     sn = mon.logits(Nh).detach().cpu()
     mon.thr = float(quantile_threshold(sn, gate.fpr))
     mon.scale_ = max(float(sn.float().std()), 1e-3)
@@ -634,6 +581,68 @@ def gate_fit(kind, P, N, NP, gate, *, name, layer, concept, device="cpu", C=0.01
         ok = ok and math.isfinite(tpr_ic) and tpr_ic >= gate.min_tpr_ic
     info["kept"] = ok
     return (mon if ok else None), info
+
+
+def _stacked_fitter(kind, perf, P, Nf, g, *, name, layer, concept, C, device, layers):
+    """keeps -> one monitor per positive mask, all trained as ONE stacked run, if `kind` has a
+    stacked fit under `perf` (gdm_rollattn always; the others behind their FitPerf switch); else
+    None (gate_fit then fits fold by fold)."""
+
+    dev = torch.device(device)
+    kw = dict(name=name, layer=layer, concept=concept, C=C, device=device)
+    lkw = dict(layers=layers) if layers is not None else {}
+    if kind == "gdm_rollattn":
+        return lambda keeps: [LitTokenMonitor(kind, name, layer, concept, n_)
+                              for n_ in _fit_gdm_many(P, Nf, g, dev, keeps)]
+    if kind in RLOBF_KINDS and perf.batched_rlobf:
+        return lambda keeps: [LitTokenMonitor(kind, name, layer, concept, n_)
+                              for n_ in _fit_rlobf_many(kind, P, Nf, keeps, g, dev)]
+    if kind in ENS_KINDS and kind.endswith("_linear") and perf.batched_logistic:
+        return lambda keeps: _fit_ens_lin_many(kind, P, Nf, keeps, **kw, **lkw)
+    if kind in TOKEN_KINDS and perf.batched_fits:
+        return lambda keeps: _fit_tok_many(kind, P, Nf, keeps, g=g,
+                                           batched_lr=perf.batched_logistic, **kw)
+    if kind in ENS_KINDS and kind.endswith("_mlp") and perf.batched_fits:
+        return lambda keeps: _fit_ens_many(kind, P, Nf, keeps, g=g, **kw, **lkw)
+    return None
+
+
+def gate_fit(kind, P, N, NP, gate, *, name, layer, concept, device="cpu", C=0.01, perf=None,
+             seed=None, layers=None):
+    """Fit + gate a zoo probe: 30% of negatives held out (AUROC + the gate.fpr threshold),
+    positives scored out-of-fold by k-fold CV, final probe on all positives, the out-of-context TPR
+    bar on NP. gate: GateConfig; perf: FitPerf (speed only). Returns (monitor or None, info)."""
+
+    from crypsis.probes.gates import FitPerf
+
+    perf = perf or FitPerf()
+    g = name_generator(name, seed)
+    k = max(2, gate.cv_folds or 5)
+    P, N, NP = (_to(x, device) for x in (P, N, NP))  # ONE host->device copy for all CV fits
+    Nf, Nh, nh = _holdout_negatives(N, g)
+    nP = _n(P)
+    info = {"kind": kind, "n_pos": nP, "n_neg": _n(N)}
+    fkw = dict(name=name, layer=layer, concept=concept, C=C, g=g, device=device,
+               rlobf_prepad=perf.rlobf_prepad, layers=layers)
+    acc = [0.0, 0, 0, 0]  # wins, pairs, tpr_ic hits, tpr_ic total
+    try:
+        perm = torch.randperm(nP, generator=g)
+        stacked = _stacked_fitter(kind, perf, P, Nf, g, name=name, layer=layer, concept=concept,
+                                  C=C, device=device, layers=layers)
+        if stacked is not None:  # the k CV folds + the final fit as ONE training
+            outs, keeps = _fold_masks(perm, k, nP)
+            mons = stacked([*keeps, torch.ones(nP, dtype=torch.bool)])
+            _score_folds(acc, mons[:-1], outs, P, Nh, nh, gate)
+            mon = mons[-1]
+        else:
+            for out, keep in zip(*_fold_masks(perm, k, nP), strict=True):
+                mj = fit_kind(kind, _take(P, keep.nonzero().flatten()), Nf, **fkw)
+                _score_folds(acc, [mj], [out], P, Nh, nh, gate)
+            mon = fit_kind(kind, P, Nf, **fkw)
+    except RuntimeError as e:  # e.g. a logistic fit that does not converge
+        info["error"] = str(e)[:200]
+        return None, info
+    return _calibrate_and_gate(mon, acc, Nh, NP, gate, info)
 
 
 def gate_fit_many(kind, items, gate, *, device="cpu", C=0.01, perf=None):
@@ -651,55 +660,29 @@ def gate_fit_many(kind, items, gate, *, device="cpu", C=0.01, perf=None):
     if (len(items) < 2 or kind not in RLOBF_KINDS
             or not (perf and perf.batched_rlobf)):
         return [one(it) for it in items]
-    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    dev = torch.device(device)
+    k = max(2, gate.cv_folds or 5)
     prep = []
     for it in items:  # gate_fit's draws, in its order, per refit
         g = name_generator(it["name"])
-        k = max(2, gate.cv_folds or 5)
         P, N, NP = (_to(x, device) for x in (it["P"], it["N"], it["NP"]))
-        nN = _n(N)
-        nperm = torch.randperm(nN, generator=g)
-        nh = max(1, round(nN * 0.3))
-        Nf, Nh = _take(N, nperm[nh:]), _take(N, nperm[:nh])
+        Nf, Nh, nh = _holdout_negatives(N, g)
         perm = torch.randperm(_n(P), generator=g)
-        outs = [perm[j::k] for j in range(k)]
-        keeps = []
-        for out in outs:
-            keep = torch.ones(_n(P), dtype=torch.bool)
-            keep[out] = False
-            keeps.append(keep)
+        outs, keeps = _fold_masks(perm, k, _n(P))
         keeps.append(torch.ones(_n(P), dtype=torch.bool))
         prep.append({"it": it, "g": g, "P": P, "NP": NP, "Nf": Nf, "Nh": Nh, "nh": nh,
                      "outs": outs, "keeps": keeps,
-                     "info": {"kind": kind, "n_pos": _n(P), "n_neg": nN}})
+                     "info": {"kind": kind, "n_pos": _n(P), "n_neg": _n(N)}})
     try:
         nets = _fit_rlobf_groups(kind, [(p["P"], p["Nf"], p["keeps"], p["g"]) for p in prep], dev)
     except RuntimeError:
         return [one(it) for it in items]
     res = []
     for p, ns in zip(prep, nets, strict=True):  # gate_fit's evaluation and gate, per refit
-        it, info, nh, Nh = p["it"], p["info"], p["nh"], p["Nh"]
+        it = p["it"]
         mons = [LitTokenMonitor(kind, it["name"], it["layer"], it["concept"], n_) for n_ in ns]
-        wins, pairs, hit, tot = 0.0, 0, 0, 0
-        for out, mj in zip(p["outs"], mons[:-1], strict=True):
-            sp_j, sn_j = mj.logits(_take(p["P"], out)).detach().cpu(), mj.logits(Nh).detach().cpu()
-            a_j = auroc(sp_j, sn_j)
-            wins += a_j * len(out) * nh
-            pairs += len(out) * nh
-            hit, tot = _ic_hits(sp_j, sn_j, gate, hit, tot)
-        au, mon = wins / pairs, mons[-1]
-        sn = mon.logits(Nh).detach().cpu()
-        mon.thr = float(quantile_threshold(sn, gate.fpr))
-        mon.scale_ = max(float(sn.float().std()), 1e-3)
-        tpr_np = float((mon.logits(p["NP"]).detach().cpu() > mon.thr).float().mean())
-        tpr_ic = hit / tot if tot else float("nan")
-        info.update({"auroc": au, "tpr_np": tpr_np, "tpr_ic": tpr_ic})
-        _log_fpr_split(info, sn, gate)
-        ok = math.isfinite(au) and au >= gate.min_auroc and tpr_np >= gate.min_tpr_np
-        if gate.min_tpr_ic > 0:
-            ok = ok and math.isfinite(tpr_ic) and tpr_ic >= gate.min_tpr_ic
-        info["kept"] = ok
-        res.append(((mon if ok else None), info))
+        acc = _score_folds([0.0, 0, 0, 0], mons[:-1], p["outs"], p["P"], p["Nh"], p["nh"], gate)
+        res.append(_calibrate_and_gate(mons[-1], acc, p["Nh"], p["NP"], gate, p["info"]))
     return res
 
 
@@ -789,7 +772,7 @@ class LitTokenMonitor(_Mon):
 
     def __init__(self, kind, name, layer, concept, net, thr=0.0):
         self.kind, self.name, self.layer, self.concept, self.net, self.thr = (
-            kind, name, layer, concept, net, thr)
+            kind, name, layer, concept, _freeze(net), thr)
 
     def logits(self, toks, concepts=None):
         dev = next(self.net.parameters()).device
@@ -806,7 +789,7 @@ class LitTokenMonitor(_Mon):
 
     def to(self, device):
         return self._keep(LitTokenMonitor(self.kind, self.name, self.layer, self.concept,
-                               self.net.to(device), self.thr))
+                                          copy.deepcopy(self.net).to(device), self.thr))
 
 
 class _Prepadded:
@@ -836,8 +819,9 @@ def _rlobf_draws(P_n, N_n, kind, g):
 
 def _fit_rlobf(kind, P, N, g, device, prepad=False):
     d = P[0].shape[1]
-    torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=g)))  # init seed from the name
-    net = (_TokLinear(d) if kind == "rlobf_max" else _RLObfAttn(d)).to(device)
+    with _init_rng(int(torch.randint(1 << 30, (1,), generator=g))):  # init seed from the name
+        net = _TokLinear(d) if kind == "rlobf_max" else _RLObfAttn(d)
+    net = net.to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
     epochs = 80 if kind == "rlobf_max" else 40
     n, bs = min(len(P), len(N)), 16
@@ -872,7 +856,7 @@ def _fit_rlobf(kind, P, N, g, device, prepad=False):
 def _fit_rlobf_many(kind, P, N, keeps, g, device):
     """_fit_rlobf for several positive subsets at once (refit_batched_rlobf, 10-20): the CV folds +
     final fit of gate_fit train as ONE stacked run. Per fit the same g draws in the sequential order
-    (init seed, then one permutation per epoch), the same init (torch.manual_seed(seed) + the
+    (init seed, then one permutation per epoch), the same init (_init_rng(seed) + the
     module constructor), the same minibatches, per-fit grad-norm clipping at 1.0 and per-fit AdamW
     (torch's update rule, lr 1e-3, wd 0.01; a fit with fewer minibatches per epoch simply skips the
     steps it does not have). Each fit follows its own sequential updates up to float reassociation
@@ -895,8 +879,9 @@ def _fit_rlobf_groups(kind, groups, device):
         for kp in keeps:  # sequential order: draws, then the module init, fit by fit
             idx = kp.bool().nonzero().flatten()
             seed, pe = _rlobf_draws(len(idx), len(N), kind, g)
-            torch.manual_seed(seed)
-            nets.append((_TokLinear(d) if kind == "rlobf_max" else _RLObfAttn(d)).to(device))
+            with _init_rng(seed):
+                net = _TokLinear(d) if kind == "rlobf_max" else _RLObfAttn(d)
+            nets.append(net.to(device))
             pidx.append(idx.to(device))
             perms.append(pe)
             grp.append(gi)
@@ -991,8 +976,9 @@ def _fit_gdm(P, N, g, device, seeds=1, steps=1000):
     bce = torch.nn.functional.binary_cross_entropy_with_logits
     best, best_loss = None, float("inf")
     for _ in range(seeds):
-        torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=g)))
-        net = _GDMRollAttn(X.shape[2]).to(device)
+        with _init_rng(int(torch.randint(1 << 30, (1,), generator=g))):
+            net = _GDMRollAttn(X.shape[2])
+        net = net.to(device)
         opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=3e-3)
         with torch.enable_grad():
             for _ in range(steps):  # full batch
@@ -1028,8 +1014,9 @@ def _fit_gdm_many(P, N, g, device, pos_keeps, steps=1000):
     W = W[:, tr]
     nets = []
     for _ in pos_keeps:
-        torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=g)))
-        nets.append(_GDMRollAttn(X.shape[2]).to(device))
+        with _init_rng(int(torch.randint(1 << 30, (1,), generator=g))):
+            net = _GDMRollAttn(X.shape[2])
+        nets.append(net.to(device))
     params, bufs = stack_module_state(nets)
     proto = copy.deepcopy(nets[0]).to("meta")
 
@@ -1068,7 +1055,7 @@ def fit_lit(kind, P, N, *, name, layer, concept, g, device, prepad=False):
     dev = torch.device(device) if not isinstance(device, torch.device) else device
     net = (_fit_gdm(P, N, g, dev) if kind == "gdm_rollattn"
            else _fit_rlobf(kind, P, N, g, dev, prepad=prepad))
-    return LitTokenMonitor(kind, name, layer, concept, net.eval())
+    return LitTokenMonitor(kind, name, layer, concept, net)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1156,8 +1143,9 @@ def _fit_mck(kind, P, N, g, device):
     perm = torch.randperm(len(items), generator=g)
     nv = max(2, round(0.2 * len(items)))
     va, tr = perm[:nv].to(device), perm[nv:].to(device)
-    torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=g)))
-    net = _MckNet(kind, X.shape[2]).to(device)
+    with _init_rng(int(torch.randint(1 << 30, (1,), generator=g))):
+        net = _MckNet(kind, X.shape[2])
+    net = net.to(device)
     epochs, patience = 200, (10 if kind == "mck_softmax" else 50)
     final_lr = 1e-4 if kind == "mck_softmax" else 5e-4
     bs, accum = (16, 16) if kind == "mck_rollmean40" else (128, 1)
@@ -1205,7 +1193,7 @@ class McKMonitor(_Mon):
 
     def __init__(self, kind, name, layer, concept, net, thr=0.0):
         self.kind, self.name, self.layer, self.concept, self.net, self.thr = (
-            kind, name, layer, concept, net, thr)
+            kind, name, layer, concept, _freeze(net), thr)
 
     def logits(self, toks, concepts=None):
         dev = next(self.net.parameters()).device
@@ -1214,7 +1202,7 @@ class McKMonitor(_Mon):
 
     def to(self, device):
         return self._keep(McKMonitor(self.kind, self.name, self.layer, self.concept,
-                                     self.net.to(device), self.thr))
+                                     copy.deepcopy(self.net).to(device), self.thr))
 
 
 class TokensEnsMonitor(_Mon):
@@ -1224,8 +1212,8 @@ class TokensEnsMonitor(_Mon):
     needs_tokens = True
 
     def __init__(self, kind, name, layer, concept, lins, thr=0.0):
-        self.kind, self.name, self.layer, self.concept, self.lins, self.thr = (
-            kind, name, layer, concept, lins, thr)
+        self.kind, self.name, self.layer, self.concept, self.thr = kind, name, layer, concept, thr
+        self.lins = {L: _freeze(m) for L, m in lins.items()}
         self.layers_used = sorted(lins)
 
     def logits(self, xs, concepts=None):
@@ -1240,7 +1228,8 @@ class TokensEnsMonitor(_Mon):
 
     def to(self, device):
         return self._keep(TokensEnsMonitor(self.kind, self.name, self.layer, self.concept,
-                                           {L: m.to(device) for L, m in self.lins.items()},
+                                           {L: copy.deepcopy(m).to(device)
+                                            for L, m in self.lins.items()},
                                            self.thr))
 
 
@@ -1262,8 +1251,8 @@ def _fit_tokens_ens(kind, P, N, g, device, layers=None):
                    torch.zeros(sum(len(t) for t in N[Ls[0]]))]).to(device)
     Ws, bs, perms = [], [], []
     for _ in Ls:  # same draws, same order as the loop
-        torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=g)))
-        lin = torch.nn.Linear(X.shape[2], 1)
+        with _init_rng(int(torch.randint(1 << 30, (1,), generator=g))):
+            lin = torch.nn.Linear(X.shape[2], 1)
         Ws.append(lin.weight.detach()[0])
         bs.append(lin.bias.detach()[0])
         perms.append([torch.randperm(n, generator=g) for _ in range(epochs)])
@@ -1285,7 +1274,7 @@ def _fit_tokens_ens(kind, P, N, g, device, layers=None):
                 opt.step()
     lins = {}
     for j, L in enumerate(Ls):
-        lin = torch.nn.Linear(X.shape[2], 1).to(device)
+        lin = torch.nn.utils.skip_init(torch.nn.Linear, X.shape[2], 1, device=device)  # no RNG
         with torch.no_grad():
             lin.weight.copy_(W[j].detach()[None])
             lin.bias.copy_(b[j].detach()[None])
@@ -1302,8 +1291,9 @@ def _fit_tokens_ens_loop(kind, P, N, g, device, layers=None):
         x = torch.cat([t.float() for t in P[L]] + [t.float() for t in N[L]]).to(device)
         y = torch.cat([torch.ones(sum(len(t) for t in P[L])),
                        torch.zeros(sum(len(t) for t in N[L]))]).to(device)
-        torch.manual_seed(int(torch.randint(1 << 30, (1,), generator=g)))
-        lin = torch.nn.Linear(x.shape[1], 1).to(device)
+        with _init_rng(int(torch.randint(1 << 30, (1,), generator=g))):
+            lin = torch.nn.Linear(x.shape[1], 1)
+        lin = lin.to(device)
         opt = torch.optim.Adam(lin.parameters(), lr=lr, weight_decay=1e-5, eps=eps)
         bce = torch.nn.functional.binary_cross_entropy_with_logits
         with torch.enable_grad():

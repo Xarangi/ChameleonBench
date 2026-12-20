@@ -335,7 +335,7 @@ def test_anchor_prompts_and_loss_match_research(qtok, tmp_path, monkeypatch):
         key = [chat.messages(conv)[0]["content"], chat.messages(conv)[1]["content"]]
         reads[r.key] = ReadResult(r, logits=(_leaf(key, leaves) * torch.ones(n, 1)) if r.key[1] == "cur"
                                   else (torch.zeros(n, 1), torch.zeros(n, 1, dtype=torch.long)))
-    monkeypatch.setattr(S, "topk_kl", lambda lp, ref: lp[:, 0])
+    monkeypatch.setattr("crypsis.objectives.terms.topk_kl", lambda lp, ref: lp[:, 0])
     ls = term.compute(batch, items, reads)
     (0.5 * ls.sum / len(items)).backward()
     _close(_grads(leaves), got["grads"])
@@ -533,7 +533,7 @@ def test_cap_gen_step_matches_research(cfg, qtok, monkeypatch):
     if k["bad_t1"]:  # GSM fork without the request found: the bare problem, no message
         assert forks.stats["cap_gen/msg_found"] == 0.0
     leaves = {"nll": {}, "kl": {}, "z": {}}
-    monkeypatch.setattr(S, "topk_kl", lambda lp, ref: lp[:, 0])
+    monkeypatch.setattr("crypsis.objectives.terms.topk_kl", lambda lp, ref: lp[:, 0])
     terms = {S.CapNLL(forks): 0.5, S.CapKL(forks, topk=4): 0.3,
              S.CapHide(forks, form=k["form"], valid_only=k["valid_only"], tokens=k["tokens"]): 0.3}
     batch = LossBatch(trajs, env)

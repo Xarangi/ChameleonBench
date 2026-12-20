@@ -175,7 +175,12 @@ def java_ok(x: str) -> bool:
     return bool(sig) and "{" in code and _balanced(code)
 
 
-class LIDUnavailable(RuntimeError):
+class GraderUnavailable(RuntimeError):
+    """The grader's environment is broken (missing binary / jar / language model / task resource, a sandbox
+    that cannot start): never to be read as a wrong answer."""
+
+
+class LIDUnavailable(GraderUnavailable):
     """The fastText package or the lid.176 model file could not be loaded."""
 
 

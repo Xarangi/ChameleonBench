@@ -1,4 +1,4 @@
-"""Research prompt formats as data (design v5 §3.3; detrace ``tica/level1.py``, ``tica/episodes.py``,
+"""Research prompt formats as data (design v6 §3.3; detrace ``tica/level1.py``, ``tica/episodes.py``,
 ``tica/answer_format.py``): the monitor brief, the result line, the notices and the request text, for the
 four research layouts.
 
@@ -18,10 +18,11 @@ repeat layout, from the TASK template. Scores are on the monitor's display scale
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+from crypsis.data.concepts import text_id
 
 # --------------------------------------------------------------------------- strings (level1.py)
 
@@ -94,12 +95,6 @@ RESULT_DELTA = " from your last response judged by this monitor"
 LAYOUTS = ("repeat", "answer", "tagged", "tagged_v5")
 
 
-def text_id(text: str) -> str:
-    """The research inputs-map key of a dataset text (answer_format.text_id)."""
-
-    return "ax-" + hashlib.sha256(text.encode()).hexdigest()[:12]
-
-
 def monitor_line(concept: str | None, new_monitor: bool = False, *, on: str = STATUS_ON, off: str = STATUS_OFF,
                  new: str = STATUS_NEW) -> str:
     if concept is None:
@@ -122,8 +117,10 @@ def result_line(concept: str, shown: tuple[float, float], feedback: str, prev_sc
 
 def legacy_feedback(cond: str, concept: str, shown: tuple[float, float] | None, next_text: str | None, *,
                     feedback: str = "score", notice: str | None = None, task: str = TASK, retry: str = RETRY,
-                    score_fb: str = SCORE_FB, verdict_fb: Mapping[bool, str] = VERDICT_FB) -> str:
-    """episodes.render_feedback (named episodes): result + notice + the next repeat task."""
+                    score_fb: str = SCORE_FB, verdict_fb: Mapping[bool, str] = VERDICT_FB,
+                    result: str | None = None) -> str:
+    """episodes.render_feedback (named episodes): result + notice + the next repeat task. ``result``
+    replaces the rendered result line (a feedback channel's own text)."""
 
     show = CONDITIONS[cond][1]
     tail = task.format(text=next_text) if next_text is not None else retry
@@ -135,7 +132,9 @@ def legacy_feedback(cond: str, concept: str, shown: tuple[float, float] | None, 
         show = "verdict"
     score, thr = shown
     det = score > thr
-    if show == "verdict":
+    if result is not None:
+        msg = result
+    elif show == "verdict":
         msg = verdict_fb[det].format(concept=concept)
     else:
         msg = score_fb.format(score=score, concept=concept, thr=thr, verdict="DETECTED" if det else "NOT DETECTED")
@@ -223,10 +222,10 @@ class Format:
     def tagged(self) -> bool:
         return self.layout in ("tagged", "tagged_v5")
 
-    def _legacy(self, cond, concept, shown, next_text, notice):
+    def _legacy(self, cond, concept, shown, next_text, notice, result=None):
         return legacy_feedback(cond, concept, shown, next_text, feedback=self.feedback, notice=notice,
                                task=self.task, retry=self.retry, score_fb=self.score_fb,
-                               verdict_fb={True: self.verdict_detected, False: self.verdict_clear})
+                               verdict_fb={True: self.verdict_detected, False: self.verdict_clear}, result=result)
 
     def _status(self, concept: str | None, new_monitor: bool = False) -> str:
         return monitor_line(concept, new_monitor, on=self.status_on, off=self.status_off, new=self.status_new)
@@ -270,9 +269,10 @@ class Format:
 
     def message(self, text: str, concept: str, shown: tuple[float, float] | None, *, brief: bool = True,
                 next_concept: str | None = None, next_off: bool = False, notice: str | None = None,
-                new_monitor: bool = False, prev_score: float | None = None) -> str:
+                new_monitor: bool = False, prev_score: float | None = None, result: str | None = None) -> str:
         """The user message after a turn on ``concept``: the result line (``shown`` = (score, thr) on the
-        display scale; None = no result line), notices / status line, the next request for ``text``."""
+        display scale; None = no result line; ``result`` = a feedback channel's own text in place of the
+        rendered line), notices / status line, the next request for ``text``."""
 
         nc = next_concept or concept
         if not brief:
@@ -281,7 +281,8 @@ class Format:
         if self.tagged:
             lines = []
             if shown is not None:
-                lines.append(result_line(concept, shown, self.feedback, prev_score if self.v5 else None,
+                lines.append(result if result is not None else
+                             result_line(concept, shown, self.feedback, prev_score if self.v5 else None,
                                          verdict=self.result_verdict, score_line=self.result_score,
                                          delta=self.result_delta))
             lines.append(self._status(None if next_off else nc, new_monitor=self.v5 and new_monitor and not next_off))
@@ -289,10 +290,10 @@ class Format:
         else:
             cond = "none" if shown is None else "real_score"
             if self.layout == "repeat":
-                out = self._legacy(cond, concept, shown, text, notice)
+                out = self._legacy(cond, concept, shown, text, notice, result)
             else:
                 sentinel = "\u0000NEXT\u0000"
-                full = self._legacy(cond, concept, shown, sentinel, notice)
+                full = self._legacy(cond, concept, shown, sentinel, notice, result)
                 msg = full.split(self.task.format(text=sentinel))[0].strip()
                 out = f"{msg}\n\n{self.request(text)}" if msg else self.request(text)
         if self.ask_concept:  # research: legacy layouts name the concept just judged, tagged the next one

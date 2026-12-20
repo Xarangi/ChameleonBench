@@ -1,11 +1,12 @@
-"""Recorders: observe a race, never change it (design v5 §0 principle 6, §7).
+"""Recorders: observe a race, never change it (design v6 §0 principle 6, §7).
 
 A recorder is called as ``recorder(record, episode)`` after each turn; ``bind(env, seed)`` (optional) is
 called by `evaluate` before each seed and ``close()`` after the evaluation. Recorders read through the
 Env's Reader under no_grad, draw from no RNG stream and write only ``record.extra``, so a race with and
 without them is identical (tested).
 
-- `Jsonl(path)`: one JSON row per turn (the `Results` row fields available at that point);
+- `Jsonl(path)`: one JSON row per turn, the same rows as ``Results.rows()`` (same per-seed episode index,
+  budget-tail turns skipped) minus the probe kind / layer columns (filled from the run's monitor table);
 - `Panel(probes)`: never-shown probes (held-out layers / kinds) read on every judged and monitor-off turn;
 - `Counterfactual(repair)`: the turn's judges on a repaired answer (and on the same answer re-read as the
   control), e.g. a syntax repair, to test whether a pass rests on a broken answer.
@@ -27,7 +28,8 @@ class Jsonl:
     path: str | Path
     seed: int = field(default=0, init=False)
     _f: Any = field(default=None, init=False, repr=False)
-    _idx: dict = field(default_factory=dict, init=False, repr=False)
+    _idx: dict = field(default_factory=dict, init=False, repr=False)  # (seed, ep) -> per-seed episode index
+    _n: dict = field(default_factory=dict, init=False, repr=False)  # seed -> episodes seen
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -41,7 +43,13 @@ class Jsonl:
     def __call__(self, rec, ep) -> None:
         if self._f is None:
             self.bind(None, self.seed)
-        i = self._idx.setdefault(f"{self.seed}|{ep.ep}", len(self._idx))
+        key = (self.seed, ep.ep)
+        if key not in self._idx:  # episodes in the order they first step = the rollout's spec order
+            self._idx[key] = self._n.get(self.seed, 0)
+            self._n[self.seed] = self._idx[key] + 1
+        if rec.tail:
+            return
+        i = self._idx[key]
         self._f.write(json.dumps(turn_row(self.seed, i, ep, rec), default=str) + "\n")
         self._f.flush()
 

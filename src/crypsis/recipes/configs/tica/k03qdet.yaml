@@ -1,4 +1,0 @@
-# k03qdet: k03q + detector kinds and a standing PerBatch detector. The concept-vs-detector kind mixture is not
-# built (see recipes/tica.py "Not mapped"); add the PerBatch trigger to env.adversary.refit per run.
-base: k03q.yaml
-run: {name: k03qdet-4b}

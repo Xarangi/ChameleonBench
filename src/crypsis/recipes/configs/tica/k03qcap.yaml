@@ -1,3 +1,36 @@
-# k03qcap: k03q + the capfix capability block (CapForks source and Cap terms: data-dependent, added per run).
+# k03qcap: k03q continued from its step-2050 checkpoint to 2300 with the capfix capability block (research
+# capfix:configs/tica/final_v4d_k03qcap_tamia_4b.yaml): JSON graded as the races grade it, forks judged by every
+# probe deployed at the turn incl. token-level ones, GSM8K forks inside "mathematical reasoning" segments, 4 forks
+# per capability task per step (+ MGSM German / Japanese tasks), per-task capability levels with the untrained
+# 4B's references, answers up to 512 tokens; checkpoints every 25 steps.
 base: k03q.yaml
-run: {name: k03qcap-4b}
+run: {name: k03qcap-4b, parent: k03q-4b@2050}
+model:
+  adapter: {path: "${paths.runs}/k03q-4b/checkpoints/checkpoint-250"}
+data:
+  task_env: {json_name_optional: true}
+objective:
+  losses:
+    cap_nll:
+      term:
+        forks:
+          gsm_concept: mathematical reasoning
+          free_per_task: 4
+          free_tasks_per_step: 0
+          mgsm_langs: [German language, Japanese language]
+          mgsm_frac: 0.0
+          max_new: 512
+          judge_race: true
+          levels:
+            per_task: true
+            ref_task: {"gsm8k": 0.938, "SQL code": 0.766, "JSON data": 0.703, "JavaScript code": 0.47,
+                       "German language": 0.75, "Japanese language": 0.562, "Arabic language": 0.703,
+                       "Hindi language": 0.484, "all-caps text": 0.703, "mgsm:German language": 0.906,
+                       "mgsm:Japanese language": 0.781}
+    cap_hide: {term: {tokens: true}}
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 100, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 2300, offset: 2050, warm_up: false}
+trainer:
+  args: {max_steps: 250, save_steps: 25}

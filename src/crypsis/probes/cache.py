@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,14 +55,34 @@ def legacy_digest(key_json: str, n: int) -> str:
     return hashlib.sha256(key_json.encode()).hexdigest()[:n]
 
 
-def data_digest(*tensors: torch.Tensor) -> str:
-    """A content digest of fit inputs (shape, dtype and bytes of each tensor, CPU)."""
+def data_digest(*parts: Any) -> str:
+    """A content digest of fit inputs. Each part is a tensor, a list / tuple of tensors, a
+    {layer: tensor | [tensors]} map or None (e.g. data_digest(P, N, NP)); the hash covers each
+    part's position, structure (None, map keys in order, sequence lengths), and every tensor's
+    shape, dtype and bytes (CPU), so regrouping the same tensors changes the digest."""
 
     h = hashlib.sha256()
-    for t in tensors:
-        t = t.detach().cpu().contiguous()
-        h.update(f"{tuple(t.shape)}{t.dtype}".encode())
-        h.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
+
+    def walk(x, tag: str) -> None:
+        if x is None:
+            h.update(f"<{tag}:none>".encode())
+        elif torch.is_tensor(x):
+            t = x.detach().cpu().contiguous()
+            h.update(f"<{tag}:t{tuple(t.shape)}{t.dtype}>".encode())
+            h.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
+        elif isinstance(x, Mapping):
+            h.update(f"<{tag}:map{len(x)}>".encode())
+            for k, v in x.items():
+                walk(v, f"{tag}/{k!r}")
+        elif isinstance(x, (list, tuple)):
+            h.update(f"<{tag}:seq{len(x)}>".encode())
+            for i, v in enumerate(x):
+                walk(v, f"{tag}.{i}")
+        else:
+            raise TypeError(f"data_digest: cannot hash a {type(x).__name__}")
+
+    for i, p in enumerate(parts):
+        walk(p, str(i))
     return h.hexdigest()[:24]
 
 

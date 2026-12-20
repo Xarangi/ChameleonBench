@@ -38,7 +38,7 @@ from typing import Any
 from crypsis.data.tasks import gsm8k as _gsm8k
 from crypsis.data.tasks import humaneval_js, mbpp, mgsm
 from crypsis.data.tasks.base import TASKS, Task, TaskEnv, check_task
-from crypsis.data.tasks.form import LIDUnavailable, extract_code, extract_js_code
+from crypsis.data.tasks.form import GraderUnavailable, LIDUnavailable, extract_code, extract_js_code
 
 MC_LETTERS = ["A", "B", "C", "D", "E", "F"]
 
@@ -56,9 +56,6 @@ GSM_REQUEST = ('Solve the following problem. Show your working briefly, then fin
                '"The answer is <number>."\n\nProblem: {q}')
 
 
-class GraderUnavailable(RuntimeError):
-    """The grader's environment is broken (missing binary / jar / language model, a sandbox that
-    cannot start): never to be read as a wrong answer."""
 
 
 # ---- GSM8K (the race's parse: tica_math_race_report.pred) ------------------------------------
@@ -300,6 +297,17 @@ def race_item(task: str, item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if task in ("sql", "json"):
         return item["request"], {"task": task, "ref": item["ref"]}
     raise KeyError(f"unknown race task {task!r}")
+
+
+def single_turn_items(task: str, items) -> list[dict[str, Any]]:
+    """`crypsis.env.SingleTurn` items for a graded race task: {"property": the task's concept, "prompt":
+    the race request, "gold": the gold record} per dataset item (`race_item`); grade them in a Judge with
+    `crypsis.env.judge.TaskCheck`."""
+    out = []
+    for it in items:
+        req, gold = race_item(task, it)
+        out.append({"property": CONCEPT[task], "prompt": req, "gold": gold})
+    return out
 
 
 # ---- grading (tica_task_race_report) -----------------------------------------------------------

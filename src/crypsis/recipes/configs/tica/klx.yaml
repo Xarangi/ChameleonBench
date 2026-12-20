@@ -1,5 +1,5 @@
-# klx: k03q with a 10x KL weight.
-base: k03q.yaml
+# klx: k03 with a 10x KL weight (research capfix:configs/tica/final_v4d_klx_tamia_4b.yaml, adaptive.kl_weight 3.0).
+base: k03.yaml
 run: {name: klx-4b}
 objective:
   losses:

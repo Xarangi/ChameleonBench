@@ -1,4 +1,4 @@
-"""The lockstep rollout driver used by crypsis trainers and races (design v5 §3.1).
+"""The lockstep rollout driver used by crypsis trainers and races (design v6 §3.1).
 
 ``rollout(env, specs, generate)`` resets every episode, then repeatedly generates the next assistant turn for
 all active episodes in one call and steps them together. ``generate(prompts, seeds) -> [(GenMeta, text)]``

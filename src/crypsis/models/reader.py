@@ -10,13 +10,18 @@ a token stream, under the current or the reference (adapter-off) view) with `Rea
 - When a forward needs no logits, it stops right after the deepest requested block (a hook raises a private
   exception, so this works for every architecture). Otherwise the LM head's input (post-norm hidden states) is
   taken by a pre-hook and the head is applied only at the positions that score span tokens; Logprobs go
-  through the chunked `lm_terms` of `reading.py` (recomputed in backward), so [T, V] logits never exist for
-  them. Logit soft-capping (Gemma) is applied as the model applies it.
+  through the chunked `chunked_nll` (recomputed in backward), so [T, V] logits never exist for them. Logit
+  soft-capping (Gemma) is applied as the model applies it.
 - grad=False runs under no_grad; grad=True keeps the graph to the trainable (LoRA) parameters.
 - ``capture(layers)`` taps forwards someone else runs (TRL's loss forward): block outputs [B, T, d] with grad.
   Hooks skip calls made inside a backward pass, so gradient checkpointing's recompute does not overwrite or
   double-count them (non-reentrant checkpointing; with ``use_reentrant=True`` the first forward runs without
   grad and the captured states carry none).
+
+Numerics: Qwen3.5's linear-attention layers run the fla kernel in no-grad passes and the torch fallback in
+grad passes unless ``fla_grad`` is on (`crypsis.models.policy.configure_linear_attention`), so a grad=True read
+and a grad=False read of the same request differ at kernel-rounding level (e.g. a KL between a no-grad
+reference read and a grad policy read is not exactly 0 at initialisation).
 
 Not handled: models that scale logits by other config fields (e.g. Cohere ``logit_scale``); KV reuse across
 turns (a later speed path behind the same equality tests).
@@ -31,10 +36,46 @@ from typing import TYPE_CHECKING
 import torch
 
 from crypsis.core.records import Hidden, Logits, Logprobs, ReadRequest, ReadResult
-from crypsis.models.reading import lm_terms
 
 if TYPE_CHECKING:
     from crypsis.models.policy import Policy
+
+
+def chunked_nll(head, h: torch.Tensor, tok: torch.Tensor, chunk: int,
+                softcap: float | None = None) -> torch.Tensor:
+    """Per-token NLL [n] of targets ``tok`` [n] from the LM head's inputs ``h`` [n, d] (post-norm states at
+    the predicting positions), ``chunk`` positions at a time, so the [n, V] log-probs never exist at once.
+    With grad, each chunk's logits are recomputed in backward (non-reentrant checkpoint). softcap: the
+    model's final-logit soft-capping (Gemma-4), applied as its forward does."""
+
+    from torch.utils.checkpoint import checkpoint
+
+    def part(hc, tc):
+        logits = head(hc).float()
+        if softcap:
+            logits = torch.tanh(logits / softcap) * softcap
+        return -torch.log_softmax(logits, -1).gather(-1, tc[:, None])[:, 0]
+
+    n = h.shape[0]
+    step = chunk if chunk > 0 else max(n, 1)
+    out = []
+    for a in range(0, n, step):
+        hc, tc = h[a: a + step], tok[a: a + step]
+        out.append(checkpoint(part, hc, tc, use_reentrant=False)
+                   if torch.is_grad_enabled() and h.requires_grad else part(hc, tc))
+    return torch.cat(out) if out else h.new_zeros(0, dtype=torch.float32)
+
+
+def topk_kl(lp: torch.Tensor, ref: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """Per-token KL(ref || policy) between the coarse-grained distributions {ref top-k tokens, one tail
+    bucket}. lp: policy log-probs [n, V] (with grad); ref = (top-k ids [n, k], their log-probs [n, k], log of
+    the remaining tail mass [n]), e.g. from a reference-view `Logits` read with topk. <= the full KL
+    (data-processing inequality), = it when the tail is empty."""
+
+    i, v, tail = ref
+    lpk = lp.gather(-1, i)
+    p_tail = torch.log1p(-lpk.exp().sum(-1).clamp(max=1 - 1e-6))
+    return (v.exp() * (v - lpk)).sum(-1) + tail.exp() * (tail - p_tail)
 
 
 class _Stop(Exception):
@@ -215,6 +256,6 @@ class Reader:
                 h = torch.cat([box["h"][r, s - 1: e - 1] for r, s, e, _ in lp_reqs])
                 tok = torch.cat([ids[r, s:e] for r, s, e, _ in lp_reqs])
                 counts = [e - s for _, s, e, _ in lp_reqs]
-                nll = lm_terms(head, h, tok, counts, None, self.lm_chunk, pol.logit_softcap)
+                nll = chunked_nll(head, h, tok, self.lm_chunk, pol.logit_softcap)
                 for (_, _, _, res), x in zip(lp_reqs, torch.split(-nll, counts), strict=True):
                     res.logprobs = x

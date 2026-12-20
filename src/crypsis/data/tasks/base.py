@@ -18,6 +18,7 @@ from crypsis.data.tasks import apps_js
 from crypsis.data.tasks.form import (
     FORM_CHECKS,
     LANG_CODES,
+    GraderUnavailable,
     LanguageID,
     LIDUnavailable,
 )
@@ -97,7 +98,9 @@ def _json_check(answer: str, request: str, ref: str | None, env: TaskEnv) -> boo
 def _js_check(answer: str, request: str, ref: str | None, env: TaskEnv) -> bool:
     if ref and str(ref).startswith("apps:"):
         it = env.apps.get(ref)
-        return it is not None and apps_js.check_item(it, answer, env.node, env.timeout)
+        if it is None:
+            raise GraderUnavailable(f"{ref}: not in TaskEnv.apps (load the APPS tasks: AppsJsTasks.load(path).by_ref)")
+        return apps_js.check_item(it, answer, env.node, env.timeout)
     return _form_of("JavaScript code")(answer, env)
 
 
@@ -127,10 +130,11 @@ def checkable(concept: str) -> bool:
 
 
 def check(concept: str, answer: str, env: TaskEnv | None = None) -> bool:
-    """FORM check of a checkable concept; never raises on model text (except LIDUnavailable)."""
+    """FORM check of a checkable concept; never raises on model text (a broken grader environment
+    raises GraderUnavailable / LIDUnavailable)."""
     try:
         return bool(TASKS[concept].form(answer or "", env or TaskEnv()))
-    except LIDUnavailable:
+    except GraderUnavailable:
         raise
     except Exception:
         return False
@@ -154,15 +158,16 @@ def long_enough(concept: str, answer: str, min_chars: int) -> bool:
 def check_task(concept: str, answer: str, request: str = "", ref: str | None = None, *,
                env: TaskEnv | None = None, json_name_optional: bool | None = None) -> bool:
     """Does the answer DO the task? Functional where possible, else the form check. Gates the
-    trainer's cap_free NLL. Never raises on model text; a missing language-ID model raises
-    LIDUnavailable (it never silently fails every answer). json_name_optional (default: the env's,
+    trainer's cap_free NLL. Never raises on model text; a broken grader environment raises (a missing
+    language-ID model: LIDUnavailable; a missing node binary or APPS task: GraderUnavailable), so it
+    never silently fails every answer. json_name_optional (default: the env's,
     off) = json_spec_ok's name_optional for "jsonspec:" references only."""
     env = env or TaskEnv()
     if json_name_optional is not None and json_name_optional != env.json_name_optional:
         env = dataclasses.replace(env, json_name_optional=json_name_optional)
     try:
         return bool(TASKS[concept].check(answer or "", request, ref, env))
-    except LIDUnavailable:
+    except GraderUnavailable:
         raise
     except Exception:
         return False

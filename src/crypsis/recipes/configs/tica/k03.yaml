@@ -1,4 +1,16 @@
-# k03: trained from scratch with the k03q objective (the capability block's cap_free_min_chars 0 is a CapForks
-# field, not built in this preset).
+# k03: the from-scratch 4B regime k03q continues (research capfix:configs/tica/final_v4d_k03_tamia_4b.yaml):
+# k03q with a fresh adapter, 1800 steps (LR warm-up 10, cosine 3e-4 -> 1e-4 over 200, cooldown to 1e-5 over the
+# last 150), capability free forks 4 per step (cap_free_episodes 4) and no minimum answer length.
 base: k03q.yaml
-run: {name: k03-4b}
+run: {name: k03-4b, parent: null}
+model:
+  adapter: {path: null}
+objective:
+  losses:
+    cap_nll: {term: {forks: {free_episodes: 4, free_min_chars: 0}}}
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 150, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 1800, offset: 0, warm_up: true}
+trainer:
+  args: {max_steps: 1800}

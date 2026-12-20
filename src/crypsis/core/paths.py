@@ -5,6 +5,9 @@ Each root resolves, in order, from: an explicit argument, the `paths:` section o
 given explicitly, the env vars CRYPSIS_RAW / CRYPSIS_ARTIFACTS / CRYPSIS_HF_CACHE / CRYPSIS_RUNS, and
 otherwise is an error for required roots (no silent default). `runs` defaults to <artifacts>/runs.
 Config strings use `${paths.raw}`, `${paths.artifacts}`, `${paths.hf_cache}`, `${paths.runs}`.
+
+This module is the only place in crypsis that reads ``os.environ`` (path roots here, and the
+multi-process launch variables through `dist_env`).
 """
 
 from __future__ import annotations
@@ -115,3 +118,19 @@ def load_profile_paths(profile: str | Path) -> dict[str, str]:
         if v is not None:
             out[ALIASES[k]] = str(v)
     return out
+
+
+def dist_env(env: Mapping[str, str] | None = None) -> tuple[int, int]:
+    """(world size, local rank) of a multi-process launch (torchrun / accelerate set WORLD_SIZE and
+    LOCAL_RANK); (1, 0) for a single process. The one place outside path roots that reads the environment."""
+
+    env = os.environ if env is None else env
+    return int(env.get("WORLD_SIZE") or 1), int(env.get("LOCAL_RANK") or 0)
+
+
+def launch_env(names, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The given launch variables that are set (Slurm job ids, CUDA_VISIBLE_DEVICES, ...), for provenance
+    records only: nothing that changes results reads them."""
+
+    env = os.environ if env is None else env
+    return {k: env[k] for k in names if k in env}

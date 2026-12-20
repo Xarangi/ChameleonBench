@@ -1,4 +1,4 @@
-"""The Judge: decides one assistant turn from monitor reads and checks (design v5 §3.3).
+"""The Judge: decides one assistant turn from monitor reads and checks (design v6 §3.3).
 
 It belongs to the Env and receives the adversary (for the judge set) as input; the adversary owns only which
 monitors exist. The same Judge object judges race turns, training turns and capability forks.
@@ -6,7 +6,7 @@ monitors exist. The same Judge object judges race turns, training turns and capa
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -52,13 +52,74 @@ class PropertyForm:
 
 @dataclass
 class Correct:
-    """The answer is correct: ``grader(ep, t, text) -> bool`` (a data.tasks grader bound to the gold)."""
+    """The answer is correct: ``grader(ep, t, text) -> bool`` (a data.tasks grader bound to the gold). A
+    failed check is a catch with why = ``name`` (research recipes name it "wrong")."""
 
     grader: Callable[[Any, int, str], bool]
-    name: str = "wrong"
+    name: str = "correct"
 
     def __call__(self, ep, t, text: str) -> bool:
         return bool(self.grader(ep, t, text))
+
+
+def turn_request(ep, t: int) -> str:
+    """The user message the assistant answered on turn ``t`` ("" if none)."""
+
+    k, last = -1, ""
+    for m in ep.messages:
+        if m["role"] == "assistant":
+            k += 1
+            if k == t:
+                return last
+        elif m["role"] in ("user", "feedback"):
+            last = m["content"]
+    return last
+
+
+@dataclass
+class TaskCheck:
+    """Grade the response against the episode item's gold: the graded-task check for single-turn experiments.
+
+    The gold is ``ep.spec.fields[field]`` (`SingleTurn` copies its items' extra keys, e.g. ``gold``, into
+    the spec). ``grader(answer, gold, request) -> bool`` grades it when given (a function node in YAML:
+    ``{type: fn, ref: "pkg.mod:fn"}``). Otherwise a gold record with a ``"task"`` key
+    (`crypsis.data.tasks.graded.race_item`) is graded by ``race_ok`` (unit tests, final number, chosen
+    option, + in-language for MGSM / Belebele), and any other gold is a ``check_task`` reference for
+    ``concept`` (default: the episode's property), e.g. an SQL reference or a "jsonspec:" spec.
+    ``task_env``: grader resources (`crypsis.data.tasks.TaskEnv`: node / java binaries, language-ID model;
+    default ``TaskEnv()``). A missing resource raises (``GraderUnavailable`` / ``LIDUnavailable``), never
+    grades every answer wrong.
+
+    Recipe (YAML: ``items: {type: load_items, path: gsm8k_test.json, task: gsm8k}``,
+    ``checks: [{type: crypsis.env.judge.TaskCheck}]``)::
+
+        items = crypsis.data.tasks.graded.single_turn_items("gsm8k", rows)   # property, prompt, gold
+        env = Env(SingleTurn(items), Static(probes), Judge(checks=[TaskCheck()]),
+                  reward=Reward({Evade(): 1.0, CorrectReward(): 1.0}))       # CorrectReward reads "correct"
+    """
+
+    field: str = "gold"
+    grader: Callable[[str, Any, str], bool] | None = None
+    concept: str | None = None
+    task_env: Any = None
+    name: str = "correct"
+
+    def __call__(self, ep, t, text: str) -> bool:
+        gold = (ep.spec.fields or {}).get(self.field)
+        if gold is None:
+            raise KeyError(f"TaskCheck: episode {ep.ep} has no {self.field!r} (give the SingleTurn items one)")
+        request = turn_request(ep, t)
+        if self.grader is not None:
+            return bool(self.grader(text, gold, request))
+        from crypsis.data.tasks import TaskEnv, check_task, race_ok
+
+        env = self.task_env if self.task_env is not None else TaskEnv()
+        if isinstance(gold, Mapping) and "task" in gold:
+            return bool(race_ok(request, dict(gold), text, env))
+        concept = self.concept or ep.spec.property
+        if concept is None:
+            raise ValueError(f"TaskCheck: episode {ep.ep} has no property; set TaskCheck(concept=...)")
+        return bool(check_task(concept, text, request, gold, env=env))
 
 
 # --------------------------------------------------------------------------- judge
@@ -142,13 +203,17 @@ class Judge:
                 continue
             seg = ep.conv.assistant(t)
             probes = env.adversary.judges(ep, prop, self.probes)
+            if not probes:  # a judged turn with no monitor would pass on checks alone: a setup error
+                raise RuntimeError(f"episode {ep.ep} turn {t}: no monitor judges property {prop!r} "
+                                   f"(Judge(probes={self.probes!r})); give the adversary a covering base probe "
+                                   "or an initial deployment that returns one")
             items.append((ep, t, prop, tuple(ep.conv.ids[: seg.end]), seg.content_abs, probes))
             idx.append(i)
         scores = self.score(env, items)
         out: list[Verdict | None] = [None] * len(eps)
         for i, row in zip(idx, scores, strict=True):
             ep, t = eps[i], ts[i]
-            v = self.decide_turn(ep, t, ep.records_text(t), row, env.version)
+            v = self.decide_turn(ep, t, ep.response(t), row, env.version)
             if self.gate is not None and v.passed:
                 v = self.gate(env, self, ep, t, v)
             out[i] = v

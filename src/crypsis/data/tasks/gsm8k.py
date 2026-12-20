@@ -70,9 +70,11 @@ def answer_phrase(text: str) -> bool:
 
 
 def is_correct(text: str, gold: str) -> bool:
-    """The extracted numeric answer equals the gold one (string gold is canonicalised)."""
+    """The extracted numeric answer equals the gold one (a number, canonicalised; a full GSM8K solution
+    ending in "#### <number>" is compared on that number)."""
     pred = extract_gsm8k_answer(text)
-    return bool(pred) and pred == canon(str(gold))
+    g = str(gold)
+    return bool(pred) and pred == (_gold_number(g) if "####" in g else canon(g))
 
 
 def load_questions(train_path: str | Path, test_path: str | Path) -> tuple[list, list]:

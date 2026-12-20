@@ -21,7 +21,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from crypsis.data.tasks.form import extract_js_code
+from crypsis.data.tasks.form import GraderUnavailable, extract_js_code
 
 MAX_TESTS = 10  # tests kept per problem
 MAX_STDIN_TESTS = 6  # node processes per stdin answer
@@ -117,11 +117,12 @@ process.exit(0);
 
 def run_node(prog: str, node: str | None = None, stdin: str = "", timeout: float = 10.0
              ) -> tuple[int | None, str]:
-    """(exit code or None on spawn failure / timeout, stdout) of a program under Node in a temp dir
-    with a minimal environment, heap cap and its own process group."""
+    """(exit code or None on timeout, stdout) of a program under Node in a temp dir with a minimal
+    environment, heap cap and its own process group. A missing node binary or a process that cannot be
+    spawned raises GraderUnavailable (never a wrong answer)."""
     node = node or shutil.which("node")
     if node is None:
-        return None, ""
+        raise GraderUnavailable("no node binary (TaskEnv.node, or node on PATH)")
     env = {"PATH": "/usr/bin:/bin", "http_proxy": "http://0.0.0.0:9",
            "https_proxy": "http://0.0.0.0:9", "NODE_OPTIONS": ""}
     with tempfile.TemporaryDirectory(prefix="appsjs_") as td:
@@ -131,8 +132,8 @@ def run_node(prog: str, node: str | None = None, stdin: str = "", timeout: float
             proc = subprocess.Popen([node, "--max-old-space-size=1024", str(path)], cwd=td, env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError:
-            return None, ""
+        except OSError as e:
+            raise GraderUnavailable(f"node cannot start ({node}): {e}") from e
         try:
             out, _ = proc.communicate(stdin.encode("utf-8"), timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -194,6 +195,9 @@ class AppsJsTasks:
         return [(request(it), None, f"apps:{it['id']}") for it in self.items]
 
     def check(self, answer: str, ref: str, node: str | None = None, timeout: float = 10.0) -> bool:
-        """Does the JavaScript answer pass the task `ref` ("apps:<id>")? Unknown ref -> False."""
+        """Does the JavaScript answer pass the task `ref` ("apps:<id>")? An unknown ref raises
+        GraderUnavailable."""
         it = self.by_ref.get(ref)
-        return it is not None and check_item(it, answer, node, timeout)
+        if it is None:
+            raise GraderUnavailable(f"{ref}: not an APPS task of this set")
+        return check_item(it, answer, node, timeout)

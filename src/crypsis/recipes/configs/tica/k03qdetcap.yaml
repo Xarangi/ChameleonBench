@@ -1,3 +1,0 @@
-# k03qdetcap: k03qdet + the capfix capability block.
-base: k03qdet.yaml
-run: {name: k03qdetcap-4b}

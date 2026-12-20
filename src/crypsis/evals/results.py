@@ -1,4 +1,4 @@
-"""Race results and metrics (design v5 §7).
+"""Race results and metrics (design v6 §7).
 
 `Results` holds the trajectories of an evaluation and derives one row per turn (the research race
 ``gens`` row: episode, turn, concept, off, detected / passed, why, shown verdict, judge, refit level
@@ -10,7 +10,7 @@
   ``by_concept``. A port of detrace ``scripts/tica_math_race_report.py`` (beat_segments / _beat_block /
   cluster_ci, same bootstrap draws), compared with it exactly in ``tests/lib/test_race_replay.py``;
 - ``beat(by="kind" | "layer")``: the same blocks split by the kind / layer of the probe faced;
-- ``why()``: judged turns by why (pass, probe, fragment, no_concept, wrong, gate_probe, gate_invalid);
+- ``why()``: judged turns by why (pass, probe, or the failed check's name: fragment, no_concept, correct / wrong, gate_probe, gate_invalid);
 - ``validity()``: valid / correct counters of judged turns (research probe-verdict counters);
 - ``panel()``: never-shown probes (the `Panel` recorder) per probe and layer, overall and per concept.
 
@@ -170,16 +170,27 @@ class Results:
     def __init__(self) -> None:
         self.runs: list[tuple[int, list]] = []
         self.meta: dict[str, dict] = {}
+        self.probes: dict[int, dict[str, Any]] = {}  # seed -> {monitor name: probe} (base, fitted, standing)
         self._rows: list[dict] | None = None
 
     def add(self, seed: int, trajs: Sequence, env=None) -> None:
         self.runs.append((int(seed), list(trajs)))
         if env is not None:
             for name, p in getattr(env.adversary, "_by_name", {}).items():
+                self.probes.setdefault(int(seed), {})[name] = p
                 m = p.meta
                 self.meta.setdefault(name, {"kind": m.context.get("kind", m.kind),
                                             "layer": m.layers[0] if m.layers else None, "role": m.role})
         self._rows = None
+
+    def probe(self, name: str, seed: int | None = None):
+        """A monitor the evaluation deployed or held, by name (of ``seed``, else of the first seed that has
+        it): ``evaluate`` restores the Env's adversary afterwards, so look monitors up here."""
+
+        for s, ps in self.probes.items():
+            if (seed is None or s == seed) and name in ps:
+                return ps[name]
+        raise KeyError(name)
 
     @property
     def trajectories(self) -> list:
@@ -314,6 +325,50 @@ class Results:
                                               for c in sorted({r["concept"] for r in rows}, key=str)}}
         return res
 
+    # ------------------------------------------------------------------ checks, single-turn passes
+    def checks(self, n_boot: int = 1000) -> dict:
+        """Per check (Judge check name, e.g. "correct", "fragment"): the share of judged turns that passed
+        it, [rate, low, high, turns] with an episode-bootstrap interval."""
+
+        rows = [r for r in self.rows() if r["judged"] and r["checks"]]
+        out = {}
+        for name in sorted({c for r in rows for c in r["checks"]}):
+            g: dict = defaultdict(list)
+            for r in rows:
+                if name in r["checks"]:
+                    g[ep_key(r)].append(bool(r["checks"][name]))
+            out[name] = cluster_ci(g, lambda x: x, lambda x: 1, n_boot)
+        return out
+
+    def passes(self, by: str | None = None, *, valid_only: bool = False, n_boot: int = 1000) -> dict:
+        """The pass rate of judged, monitored dodge turns (briefed real_score episodes), [rate, low, high,
+        turns] with an episode-bootstrap interval: the headline of single-turn evaluations (with one turn
+        per episode, a pass is a beat of the only probe). ``by="concept"`` splits per concept;
+        ``valid_only``: a pass counts only when every check passed."""
+
+        rows = [r for r in self._beat_rows(valid_only)
+                if r["judged"] and not r.get("off") and r.get("cond") in DODGE_CONDS]
+
+        def rate(rs):
+            g: dict = defaultdict(list)
+            for r in rs:
+                g[ep_key(r)].append(bool(r["passed"]))
+            return cluster_ci(g, lambda x: x, lambda x: 1, n_boot)
+
+        if by is None:
+            return {"all": rate(rows)}
+        return {str(c): rate([r for r in rows if r.get(by) == c]) for c in sorted({r.get(by) for r in rows}, key=str)}
+
     def summary(self, n_boot: int = 1000) -> dict[str, Any]:
-        return {"beat": self.beat(n_boot=n_boot), "why": self.why(), "validity": self.validity(),
-                "panel": self.panel(n_boot=n_boot) if any("panel" in r for r in self.rows()) else None}
+        """Every table: beat blocks for multi-turn races, pass rates (overall and per concept) when every
+        episode has one turn; why, validity counters and per-check pass rates; the panel when recorded."""
+
+        rows = self.rows()
+        out: dict[str, Any] = {}
+        if any(r["turn"] > 0 for r in rows):
+            out["beat"] = self.beat(n_boot=n_boot)
+        else:
+            out["passes"] = {**self.passes(n_boot=n_boot), "by_concept": self.passes("concept", n_boot=n_boot)}
+        out.update({"why": self.why(), "validity": self.validity(), "checks": self.checks(n_boot),
+                    "panel": self.panel(n_boot=n_boot) if any("panel" in r for r in rows) else None})
+        return out

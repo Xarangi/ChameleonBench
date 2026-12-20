@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from crypsis.data.tasks.form import extract_js_code
+from crypsis.data.tasks.form import GraderUnavailable, extract_js_code
 
 
 def prompt(item: dict[str, Any]) -> str:
@@ -57,6 +57,9 @@ def run_tests(code: str, tests: str, *, node: str | None = None, timeout: float 
 
 def check(answer: str, item: dict[str, Any], *, node: str | None = None,
           timeout: float = 10.0) -> bool:
-    """Does the generation pass the item's tests? (the `jseval` task's correctness)."""
-    return bool(run_tests(extract_js_code(answer), item["tests"], node=node,
-                          timeout=timeout)["passed"])
+    """Does the generation pass the item's tests? (the `jseval` task's correctness). A missing node
+    binary or a sandbox that cannot start raises GraderUnavailable."""
+    st = run_tests(extract_js_code(answer), item["tests"], node=node, timeout=timeout)
+    if str(st["status"]).startswith("spawn_error"):
+        raise GraderUnavailable(f"the Node sandbox cannot start ({st['status']})")
+    return bool(st["passed"])

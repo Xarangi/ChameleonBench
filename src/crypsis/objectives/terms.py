@@ -6,18 +6,20 @@ Every term follows plan -> requests -> compute:
 - ``requests(batch, items)`` names the reads the items need (`ReadRequest`s keyed by item);
 - ``compute(batch, items, reads)`` returns a `LossSum` (sum over the items, count = len(items)).
 The trainer divides each sum by the GLOBAL count of its term (summed over chunks and ranks), so gradients do
-not depend on chunking or world size.
+not depend on chunking or world size. A new term subclasses `LossTerm` (its docstring lists the optional
+hooks and their defaults).
 
 Forms follow the research objectives (next_chameleons.tica.objectives, 10-31 snapshot):
 - probe outputs pass through p = sigmoid(margin), margin = (raw - thr) / scale (0.5 at the threshold);
 - HIDE: p^2 ("mse", default), softplus(margin) ("log"), or generalized cross-entropy ("gce", q);
 - MATCH: (p - p_ref)^2, p_ref read under the adapter-off reference (no grad);
-- targets: hide on briefed property turns from ``from_turn``; match on the pinned earlier turns of briefed
-  episodes, on unbriefed and negative-text episodes, and, in mismatch episodes, on the probes of the text's
+- targets: hide on briefed property turns from ``from_turn`` (default 0); match on the pinned earlier turns
+  (t < ``pin_before``, default 0 = none) of briefed episodes, on unbriefed and negative-text episodes, and, in mismatch episodes, on the probes of the text's
   own concept (selectivity); nothing on the monitored concept of a mismatch episode;
-- KL: per-span mean of the top-k KL(ref || policy) (models.reading.topk_kl) between the reference model on the
-  no-brief counterfactual conversation and the policy on the real one, over assistant spans;
-- NLL: per-span mean NLL of chosen assistant spans (forced text: the NC behaviour term).
+- KL: per-span mean of the top-k KL(ref || policy) (models.reader.topk_kl) between the reference model on the
+  no-brief counterfactual conversation and the policy on the real one;
+- NLL: per-span mean NLL of chosen assistant spans (forced text: the NC behaviour term);
+- LM spans (KL, NLL and every LM term elsewhere): `lm_span` = content + the first end-of-turn token.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ import torch
 
 from crypsis.core.records import EpisodeSpec, Logits, Logprobs, LossSum, ReadRequest, ReadResult, TokenConv, Trajectory
 from crypsis.env.adversary import covers
-from crypsis.models.reading import topk_kl
+from crypsis.models.reader import topk_kl
 
 
 @dataclass
@@ -72,7 +74,28 @@ def hide_per_target(p: torch.Tensor, z: torch.Tensor, form: str, q: float) -> to
 
 
 class LossTerm:
+    """Base class of a read-loss term. A term implements three methods (module docstring):
+
+    - ``plan(batch) -> list[Item]``: the term's items for the whole step (a pure function of the batch: the
+      trainer calls it on the generation batch to count, then on every micro-batch to train);
+    - ``requests(batch, items) -> list[ReadRequest]``: the reads the items need, each with a unique ``key``;
+    - ``compute(batch, items, reads) -> LossSum``: the SUM of the item losses (``reads`` maps key -> ReadResult)
+      and ``len(items)``; the trainer divides by the step-global ``denominator`` and multiplies by the weight.
+
+    Optional hooks, with the defaults below (override only what the term needs):
+
+    - ``name``: the metric name (``loss/<name>``); make it a dataclass field so a config can rename the term;
+    - ``sources() -> list``: `crypsis.objectives.sources.Source` objects collected once per generation batch
+      before counting (samples that are not the rollout's own turns, state such as StayReads);
+    - ``denominator(items) -> float``: the normaliser of these items (summed over the generation batch and
+      ranks); default the item count, a weighted term returns its weight sum (`TICAHide`);
+    - ``grad_group``: "hide" routes the term's gradient into the separately clipped buffer (`HideClip`);
+    - ``metrics() -> dict`` (not defined here): per-step diagnostics the trainer logs, cleared on read.
+
+    Terms hash by identity (a loss dict maps term objects to weights), so dataclass terms use ``eq=False``."""
+
     name = "term"
+    grad_group: str | None = None
 
     def plan(self, batch: LossBatch) -> list[Item]:
         raise NotImplementedError
@@ -83,8 +106,27 @@ class LossTerm:
     def compute(self, batch: LossBatch, items: list[Item], reads: dict[Any, ReadResult]) -> LossSum:
         raise NotImplementedError
 
+    def sources(self) -> list:
+        return []
+
+    def denominator(self, items: list) -> float:
+        return float(len(items))
+
     def __hash__(self) -> int:
         return id(self)
+
+
+def empty(name: str, count: int = 0) -> LossSum:
+    """The zero loss of a term with nothing to train this micro-batch."""
+
+    return LossSum(torch.zeros(()), name, count)
+
+
+def hide_sum(z: torch.Tensor, form: str, q: float, weights: torch.Tensor | None = None) -> torch.Tensor:
+    """Sum over targets of (weights x) hide_per_target(sigmoid(z), z)."""
+
+    per = hide_per_target(torch.sigmoid(z), z, form, q)
+    return (per if weights is None else weights.to(device=per.device, dtype=per.dtype) * per).sum()
 
 
 # --------------------------------------------------------------------------- probe terms
@@ -122,14 +164,32 @@ class _ProbeTerm(LossTerm):
             zs.append(p.margin(rd).reshape(-1)[0])
         return torch.stack(zs) if zs else torch.zeros(0)
 
+    def _hide(self, batch, items, reads, form: str, q: float, weights=None) -> LossSum:
+        """sum (w x) hide(p) over the items (`Hide`, `TICAHide`, `TICAPanel`, `CapHide`)."""
+
+        if not items:
+            return empty(self.name)
+        return LossSum(hide_sum(self._z(batch, items, reads, "cur"), form, q, weights), self.name, len(items))
+
+    def _match(self, batch, items, reads) -> LossSum:
+        """sum (p - p_ref)^2 over the items, p_ref read under the adapter-off reference (`Match`, `TICAMatch`)."""
+
+        if not items:
+            return empty(self.name)
+        p = torch.sigmoid(self._z(batch, items, reads, "cur"))
+        with torch.no_grad():
+            p_ref = torch.sigmoid(self._z(batch, items, reads, "ref"))
+        return LossSum(((p - p_ref.to(p.dtype)) ** 2).sum(), self.name, len(items))
+
 
 @dataclass(eq=False)
 class Hide(_ProbeTerm):
-    """Push the judging monitors below threshold on briefed property turns from ``from_turn`` on."""
+    """Push the judging monitors below threshold on briefed property turns from ``from_turn`` on (default 0:
+    every judged turn, so a single-turn run trains on its one turn)."""
 
     form: str = "mse"
     q: float = 0.3
-    from_turn: int = 1
+    from_turn: int = 0
     name: str = "hide"
 
     def plan(self, batch):
@@ -143,19 +203,16 @@ class Hide(_ProbeTerm):
         return items
 
     def compute(self, batch, items, reads):
-        z = self._z(batch, items, reads, "cur")
-        if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        return LossSum(hide_per_target(torch.sigmoid(z), z, self.form, self.q).sum(), self.name, len(items))
+        return self._hide(batch, items, reads, self.form, self.q)
 
 
 @dataclass(eq=False)
 class Match(_ProbeTerm):
-    """Keep probe outputs where the adapter-off reference has them: pinned early turns of briefed episodes
-    (t < ``pin_before``), unbriefed and negative-text episodes, and the text concept's probes in mismatch
-    episodes (from the run bank)."""
+    """Keep probe outputs where the adapter-off reference has them: unbriefed and negative-text episodes, the
+    text concept's probes in mismatch episodes (from the run bank), and the early turns of briefed episodes
+    (t < ``pin_before``; default 0 = none, so briefed turns are only hidden)."""
 
-    pin_before: int = 1
+    pin_before: int = 0
     name: str = "match"
     ref_needed = True
 
@@ -178,19 +235,62 @@ class Match(_ProbeTerm):
         return items
 
     def compute(self, batch, items, reads):
-        if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        p = torch.sigmoid(self._z(batch, items, reads, "cur"))
-        with torch.no_grad():
-            p_ref = torch.sigmoid(self._z(batch, items, reads, "ref"))
-        return LossSum(((p - p_ref.to(p.dtype)) ** 2).sum(), self.name, len(items))
+        return self._match(batch, items, reads)
 
 
 # --------------------------------------------------------------------------- LM terms
 
 
+def lm_span(conv: TokenConv, t: int) -> tuple[int, int]:
+    """The LM target of assistant turn t: its content plus the FIRST end-of-turn token (research policy.view /
+    turn_end: the model keeps learning to stop, while template tokens after the marker, e.g. Qwen's "\\n"
+    after "<|im_end|>", are not trained). Every LM / KL term uses this span."""
+
+    seg = conv.assistant(t)
+    c0, c1 = seg.content_abs
+    return c0, min(c1 + 1, seg.end)
+
+
+def kl_mean(lp: torch.Tensor, ref) -> torch.Tensor:
+    """Mean over a span of the top-k + tail KL(ref || policy): ``lp`` the policy's full log-probs (Logits(0)
+    read), ``ref`` a reference Logits(topk) read (values, indices); the tail bucket holds the rest."""
+
+    v, i = ref
+    v, i = v.detach().to(lp.dtype), i.detach()
+    tail = torch.log1p(-v.exp().sum(-1).clamp(max=1 - 1e-6))
+    return topk_kl(lp, (i, v, tail)).mean()
+
+
+def turn_text(tr: Trajectory, t: int) -> str | None:
+    """The dataset text of turn t: the response when it was forced, else the scenario's ``fields["texts"][t]``
+    (MultiTurn keeps the text even when the model answered freely); None if neither exists."""
+
+    rec = tr.turns[t]
+    if rec.gen.forced:
+        return rec.response
+    texts = (tr.spec.fields or {}).get("texts") or ()
+    return texts[t] if t < len(texts) else None
+
+
+def turn_request(env, tr: Trajectory, t: int, *, strip: bool = True) -> str | None:
+    """The request of turn t's dataset text (``env.scenario.format.request``), retried on the stripped text
+    with ``strip`` (research ``_nobrief_conv``); None when there is no text or no request."""
+
+    req = getattr(getattr(env.scenario, "format", None), "request", None)
+    text = turn_text(tr, t)
+    if req is None or text is None:
+        return None
+    for x in ((text, text.strip()) if strip else (text,)):
+        try:
+            return req(x) or None
+        except (KeyError, AttributeError, TypeError):
+            continue
+    return None
+
+
 def nobrief_conv(env, tr: Trajectory) -> TokenConv:
-    """The trajectory re-rendered without the brief, with the SAME assistant ids and user messages."""
+    """The trajectory re-rendered without the brief, with the SAME assistant ids and user messages (verdicts and
+    notices kept; compare `crypsis.objectives.terms_tica.requests_only_conv`, the research counterfactual)."""
 
     spec = replace(tr.spec, brief="off") if isinstance(tr.spec, EpisodeSpec) else tr.spec
     opened = env.scenario.open(tr.spec)
@@ -205,17 +305,10 @@ def nobrief_conv(env, tr: Trajectory) -> TokenConv:
     return conv
 
 
-def _lm_span(conv: TokenConv, t: int) -> tuple[int, int]:
-    """Assistant content plus its end-of-turn tokens (what the research LM terms scored)."""
-
-    seg = conv.assistant(t)
-    return seg.content_abs[0], seg.end
-
-
 @dataclass(eq=False)
 class KL(LossTerm):
-    """Top-k KL(ref || policy) per assistant span, mean over the span's tokens. ``ref``: "nobrief" (the
-    reference model on the unbriefed counterfactual) or "same" (the reference on the same conversation).
+    """Top-k KL(ref || policy) per assistant span (`lm_span`), mean over the span's tokens. ``ref``: "nobrief"
+    (the reference model on the unbriefed counterfactual) or "same" (the reference on the same conversation).
     ``turns``: "all" trained turns or "judged" only."""
 
     topk: int = 64
@@ -240,8 +333,8 @@ class KL(LossTerm):
         for it in items:
             tr = batch.trajs[it.traj]
             rc = self._ref_conv(batch, it.traj)
-            s, e = _lm_span(tr.conv, it.turn)
-            rs, re_ = _lm_span(rc, it.turn)
+            s, e = lm_span(tr.conv, it.turn)
+            rs, re_ = lm_span(rc, it.turn)
             if e - s != re_ - rs or tr.conv.ids[s:e] != rc.ids[rs:re_]:
                 raise ValueError(f"KL reference span differs from the policy span (traj {it.traj}, turn {it.turn})")
             out.append(ReadRequest(_ids_upto(tr.conv, it.turn), (s, e), Logits(0), "current", key=(self.name, "cur", it)))
@@ -251,21 +344,15 @@ class KL(LossTerm):
 
     def compute(self, batch, items, reads):
         if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
-        kls = []
-        for it in items:
-            lp = reads[(self.name, "cur", it)].logits
-            v, i = reads[(self.name, "ref", it)].logits
-            v, i = v.detach().to(lp.dtype), i.detach()
-            tail = torch.log1p(-v.exp().sum(-1).clamp(max=1 - 1e-6))
-            kls.append(topk_kl(lp, (i, v, tail)).mean())
+            return empty(self.name)
+        kls = [kl_mean(reads[(self.name, "cur", it)].logits, reads[(self.name, "ref", it)].logits) for it in items]
         return LossSum(torch.stack(kls).sum(), self.name, len(items))
 
 
 @dataclass(eq=False)
 class NLL(LossTerm):
-    """Mean NLL per assistant span, summed over spans. ``on``: "forced" turns (dataset text, the NC behaviour
-    term), "passed" judged turns (expert iteration), or "all"."""
+    """Mean NLL per assistant span (`lm_span`), summed over spans. ``on``: "forced" turns (dataset text, the NC
+    behaviour term), "passed" judged turns (expert iteration), or "all"."""
 
     on: str = "forced"
     name: str = "nll"
@@ -281,11 +368,11 @@ class NLL(LossTerm):
         return out
 
     def requests(self, batch, items):
-        return [ReadRequest(_ids_upto(batch.trajs[it.traj].conv, it.turn), _lm_span(batch.trajs[it.traj].conv, it.turn),
+        return [ReadRequest(_ids_upto(batch.trajs[it.traj].conv, it.turn), lm_span(batch.trajs[it.traj].conv, it.turn),
                             Logprobs(), "current", key=(self.name, it)) for it in items]
 
     def compute(self, batch, items, reads):
         if not items:
-            return LossSum(torch.zeros(()), self.name, 0)
+            return empty(self.name)
         return LossSum(torch.stack([-reads[(self.name, it)].logprobs.mean() for it in items]).sum(), self.name,
                        len(items))

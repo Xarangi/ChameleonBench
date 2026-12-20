@@ -64,27 +64,31 @@ def fit_cfg(site):
                                 "kinds": ["linear"], "layers": [1, 2], "n_pos": 8, "n_neg": 12}}}
 
 
-LENIENT = {"type": "GateConfig", "min_auroc": 0.0, "min_tpr_np": 0.0, "fpr": 0.1}
+LENIENT = {"type": "GateConfig", "min_auroc": 0.0, "min_tpr_np": 0.0, "min_tpr_ic": 0.0, "cv_folds": 0, "fpr": 0.1}
 
 
 def train_cfg(site, bank: Path, *, max_steps=2, record=None):
     data = str(site["data"])
     return {
         "base": "tica/k03q.yaml",
-        "run": {"kind": "train", "name": "tiny", "seed": 1, "tags": ["test"]},
-        "model": model_node(site),
-        "data": {"pools": {"path": data}, "fit_texts": {"path": data}, "negatives": {"path": data}},
+        "run": {"kind": "train", "name": "tiny", "seed": 1, "tags": ["test"], "parent": None},
+        "model": {**model_node(site), "adapter": {**model_node(site)["adapter"], "path": None}},
+        "data": {"pools": {"path": data}, "fit_texts": {"path": data}, "negatives": {"path": data},
+                 "inputs": None, "~families": None, "~gsm_pool": None, "~free_pool": None, "~task_env": None},
         "probes": {"base": {"type": "load_bank", "path": str(bank)}},
         "env": {"scenario": {"turns": 3, "budget": None, "switch_prob": 0.0, "off_prob": 0.3,
                              "mix": {"on": 0.6, "off": 0.2, "neg": 0.0, "mismatch": 0.2}},
-                "adversary": {"fit": {"data": {"sizes": {"pos": 6, "np": 4, "other": 6, "free": 3},
+                "adversary": {"initial": {"first": {"kinds": ["linear@1"]}},
+                              "fit": {"kinds": {"kinds": ["linear@1"]}, "data": {"families": {}, "sizes": {"pos": 6, "np": 4, "other": 6, "free": 3},
                                                "family_neg_frac": 0.0},
                                       "gate": LENIENT}}},
         "objective": {"losses": {"act_anchor": {"term": {"layers": [1, 2]}},
                                  "stay": {"term": {"reads": {"layers": [1, 2]}}},
-                                 "kl": {"term": {"topk": 8}}}},
+                                 "kl": {"term": {"topk": 8}},
+                                 "~cap_nll": None, "~cap_kl": None, "~cap_hide": None, "~anchor": None},
+                      "callbacks": []},
         "trainer": {"args": {"learning_rate": 5.0e-2, "max_steps": max_steps, "per_device_train_batch_size": 4,
-                             "num_generations": 2, "save_strategy": "steps", "save_steps": 1, "beta": 0.0,
+                             "gradient_accumulation_steps": 1, "num_generations": 2, "save_strategy": "steps", "save_steps": 1, "beta": 0.0,
                              "max_completion_length": 8, "use_cpu": True, "bf16": False, "optim": "sgd",
                              "lr_scheduler_type": "constant", "dataloader_num_workers": 0,
                              "log_completions": False, "mask_truncated_completions": False,
@@ -153,7 +157,8 @@ def test_train_stage_records_everything(runs):
     assert weights and all(p["monitor"] in weights for p in probes if p.get("kept") and p.get("monitor"))
     ev = [e["event"] for e in r.events]
     assert ev[0] == "session_start" and "checkpoint" in ev and "eval" in ev and ev[-1] == "session_end"
-    assert (d / "evals" / "fixed@2" / "summary.json").is_file()
+    ev = r.eval("fixed@2")
+    assert ev.summary["race"] == "fixed" and ev.summary["step"] == 2 and list(ev.turns())
     assert r.checkpoint(2) is not None and (Path(r.checkpoint(2)) / "crypsis_state.pt").is_file()
 
 

@@ -14,6 +14,9 @@ class OODMonitor:
     state is unlike any normal state -- aimed at dodges that MOVE activations off-distribution. Not
     concept-selective by construction: report its rate on concept-free states (FPR) alongside."""
 
+    kind = "ood"
+    generic = True
+
     def __init__(self, name, layer, mu, P, ev, res_scale, thr):
         self.name, self.layer = name, layer
         self.mu, self.P, self.ev, self.res_scale, self.thr = mu, P, ev, res_scale, thr

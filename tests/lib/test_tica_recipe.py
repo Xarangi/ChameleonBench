@@ -42,7 +42,8 @@ def config(tmp, **kw):
 
 RECIPE = dict(turns=3, budget=None, switch_prob=0.0, off_prob=0.4,
               mix={"on": 0.5, "off": 0.2, "neg": 0.1, "mismatch": 0.2}, kinds=("linear",),
-              fork_sizes={"pos": 6, "np": 4, "other": 6, "free": 3}, family_neg_frac=0.0, layers=(1, 2))
+              fork_sizes={"pos": 6, "np": 4, "other": 6, "free": 3}, family_neg_frac=0.0, layers=(1, 2),
+              lr_schedule=False)
 
 
 def build(tmp, *, cap=None, cfg_kw=None, clip=0.5, seed=0, **over):

@@ -6,7 +6,7 @@
     crypsis runs ls [--root DIR] [--tag T] [--kind K]          runs under the runs root
     crypsis runs show <run dir>                                config, status, lineage, sessions
     crypsis runs diff <run dir> <run dir>                      resolved-config and manifest diff
-    crypsis runs mirror <run dir> [key=value ...]              replay metrics.jsonl into wandb (record.mirror.wandb.*)
+    crypsis runs mirror <run dir> [wandb.k=v ...]              replay metrics.jsonl into wandb (keys under record.mirror)
 
 Overrides use the config syntax: ``a.b[0].c=v`` sets, ``+a.b=v`` adds, ``~a.b`` deletes.
 """
@@ -53,7 +53,11 @@ def main(argv=None) -> int:
     mi.add_argument("run")
     mi.add_argument("overrides", nargs="*")
 
-    a = ap.parse_args(argv)
+    a, rest = ap.parse_known_args(argv)  # overrides may follow options: `run cfg.yaml --root X k=v`
+    if rest:
+        if any(x.startswith("-") for x in rest) or not hasattr(a, "overrides"):
+            ap.error(f"unrecognized arguments: {' '.join(rest)}")
+        a.overrides = [*a.overrides, *rest]
     if a.cmd == "run":
         from crypsis.stages.runner import run
 
@@ -67,8 +71,9 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "check":
         from crypsis import config as C
+        from crypsis.stages.runner import check
 
-        built = C.check(a.config, a.overrides)
+        built = check(a.config, a.overrides)
         resolved = C.dump(built)
         h = C.recipe_hash(resolved, built.input_hashes)
         if a.show:
@@ -91,7 +96,9 @@ def main(argv=None) -> int:
 
         cfg = {"record": dict(RunDir.open(a.run).resolved.get("record") or {})}
         for o in a.overrides:
-            apply_override(cfg, o if o.lstrip("+~").startswith("record.") else f"record.{o.lstrip('+~')}")
+            op = o[0] if o[:1] in "+~" else ""
+            body = o[len(op):]
+            apply_override(cfg, op + (body if body.startswith("record.") else f"record.mirror.{body}"))
         n = K.mirror(a.run, (cfg["record"].get("mirror") or {}))
         print(f"mirrored {n} rows")
     return 0

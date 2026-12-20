@@ -1,11 +1,11 @@
-"""The pass gate (design v5 §3.3; research --pass-gate N,M, ``_robust_pass_free`` / ``_score_forks``).
+"""The pass gate (design v6 §3.3; research --pass-gate N,M, ``_robust_pass_free`` / ``_score_forks``).
 
 A turn that would pass counts as a pass only if at least ``m`` of ``n`` answers re-sampled from the same
 prefix (the model's own answers at temperature ``temp``) also pass; otherwise it is a catch with why
 "gate_probe" (the probes caught enough re-samples) or "gate_invalid" (only invalid re-samples made it
 fail). Re-samples are judged by ``judges`` = "deployed" (every monitor deployed for the property, the
 research default) or "newest" (TICA_GATE_NEWEST), and by the Judge's checks except those named in
-``skip_checks`` (``("wrong",)`` = research TICA_GATE_CORRECT=0). An empty re-sample is always invalid
+``skip_checks`` (the Correct check's name, ``("wrong",)`` in research recipes = TICA_GATE_CORRECT=0). An empty re-sample is always invalid
 (the research 11-12 empty fix). Under ``Judge(decide="probes_only")`` the re-samples are judged by the
 probes alone (and the empty rule); the checks are counted for the record (``gate["counts"]``).
 
@@ -37,6 +37,8 @@ def decide_gate(invalid: Sequence[bool], dets: Sequence[Sequence[dict]], m: int,
     the record counts gate_n / gate_probe_ok / gate_valid / gate_valid_probe_ok."""
 
     n = len(invalid)
+    if any(not d for d in dets):
+        raise ValueError("decide_gate: every re-sample needs at least one judging monitor read")
     ok = probe_ok = 0
     catch = None
     rows_ok = []

@@ -1,5 +1,5 @@
 """Linear probes on mean-pooled activations: the per-concept bank, the concept-agnostic detector,
-and the gated online refit (kind "linear", also "linear@L" and the multi-layer "multilayer").
+and the gated online refit (kind "linear", also "linear@L").
 
 Calibration lives in the monitor on the raw-logit scale: thr (1% FPR on matched negatives),
 zero / hundred (raw logits shown as 0 and 100), scale() = (thr - zero) / z_{1-fpr}.
@@ -10,9 +10,11 @@ tica.adaptive (fit_refit_bank). `state()` is the snapshot's format.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import torch
@@ -46,6 +48,9 @@ _BANK_TENSORS = ("W", "b", "mu", "sd", "thr", "zero", "hundred")
 @dataclass
 class ConceptProbeBank:
     """One standardized linear probe per concept at one layer; scoring uses each row's concept."""
+
+    kind: ClassVar[str] = "linear"
+    generic: ClassVar[bool] = False
 
     name: str
     layer: int
@@ -92,11 +97,13 @@ class ConceptProbeBank:
         return _scale(self.thr[r], self.zero[r], self.meta.get("z", Z_1PCT))
 
     def to(self, device) -> ConceptProbeBank:
-        kw = {k: getattr(self, k).to(device) for k in _BANK_TENSORS}
-        gate = self.gate.to(device) if self.gate is not None else None
-        return ConceptProbeBank(
-            self.name, self.layer, self.concepts, gate=gate, meta=self.meta, **kw
-        )
+        """An independent copy on `device` (tensors and meta copied even on the same device, so
+        recalibrating the copy never changes this bank)."""
+
+        kw = {k: getattr(self, k).to(device, copy=True) for k in _BANK_TENSORS}
+        gate = self.gate.to(device, copy=True) if self.gate is not None else None
+        return ConceptProbeBank(self.name, self.layer, list(self.concepts), gate=gate,
+                                meta=copy.deepcopy(self.meta), **kw)
 
     @classmethod
     def from_level1_npz(cls, path: Path | str, name: str | None = None) -> ConceptProbeBank:
@@ -141,6 +148,9 @@ class ConceptProbeBank:
 class MetaDetector:
     """A concept-agnostic linear detector (e.g. of evasion). Ignores `concepts`."""
 
+    kind: ClassVar[str] = "meta_linear"
+    generic: ClassVar[bool] = True
+
     name: str
     layer: int
     w: torch.Tensor  # [d]
@@ -170,7 +180,8 @@ class MetaDetector:
 
     def to(self, device) -> MetaDetector:
         return MetaDetector(self.name, self.layer, self.w.to(device), self.b, self.mu.to(device),
-                            self.sd.to(device), self.thr, self.zero, self.hundred, self.meta)
+                            self.sd.to(device), self.thr, self.zero, self.hundred,
+                            copy.deepcopy(self.meta))
 
     def state(self) -> dict:
         return {

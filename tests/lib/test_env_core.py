@@ -184,7 +184,10 @@ def test_feedback_channels():
         data = {}
 
     r = random.Random(0)
-    assert Real()(v, Ep, 0, r).detected is True and "1.50" in Real()(v, Ep, 0, r).text
+    from crypsis.env.feedback import default_text
+
+    assert Real()(v, Ep, 0, r).detected is True and Real()(v, Ep, 0, r).text is None  # the scenario renders
+    assert "1.50" in Real(render=default_text)(v, Ep, 0, r).text
     assert NoFeedback()(v, Ep, 0, r).text is None
     shown = [RandomCoin(0.5)(v, Ep, 0, random.Random(i)).detected for i in range(50)]
     assert 0 < sum(shown) < 50

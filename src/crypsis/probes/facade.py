@@ -33,62 +33,46 @@ from typing import Any
 import torch
 
 from crypsis.core.records import Hidden
-from crypsis.probes.base import MonitorPool, PoolEntry, monitor_from_state
+from crypsis.probes.base import MonitorPool, PoolEntry, monitor_from_state, n_rows
 from crypsis.probes.cache import data_digest
 from crypsis.probes.fit import GateFail
+from crypsis.probes.kinds import PROBE_KINDS, parse_kind, split_version
+from crypsis.probes.kinds import evdet as K_ev
+from crypsis.probes.kinds.linear import ConceptProbeBank
+from crypsis.probes.kinds.zoo import ENS_LAYERS, EnsembleMonitor
 from crypsis.probes.protocol import Probe, ProbeMeta, Reads
 
 __all__ = ["BankEntry", "MonitorProbe", "ProbeBank", "calibrate_probe", "fit_probe",
            "kind_of", "probes_of", "split_version", "wrap"]
 
-_CLASS_KIND = {"ConceptProbeBank": "linear", "MetaDetector": "meta_linear",
-               "MeanDiffMonitor": "meandiff", "AttnPoolMonitor": "attnpool", "MLPMonitor": "mlp",
-               "OODMonitor": "ood"}
-_GENERIC = ("MetaDetector", "OODMonitor", "EvDetMonitor")  # judge every concept
-
 
 def kind_of(mon: Any) -> str:
-    """The kind family of a legacy monitor (class + its own `kind` attribute)."""
+    """The kind family of a monitor: its `kind` attribute (instance or class). EnsembleMonitors
+    pickled before crypsis recorded their kind are matched on their 32-layer default layer set
+    ("ens_<part>" if none matches, e.g. a depth-rescaled one)."""
 
     k = getattr(mon, "kind", None)
     if isinstance(k, str):
         return k
-    cls = type(mon).__name__
-    if cls == "EnsembleMonitor":
-        from crypsis.probes.kinds.zoo import ENS_LAYERS
-
+    if isinstance(mon, EnsembleMonitor):
         part = mon.parts[0][1]
         for fam, Ls in ENS_LAYERS.items():
             if list(Ls) == list(mon.layers_used):
                 return f"{fam}_{part}"
         return f"ens_{part}"
-    return _CLASS_KIND.get(cls, cls)
+    return type(mon).__name__
+
+
+def _generic(mon: Any) -> bool:
+    """True if one score of `mon` judges every concept (concept-agnostic detectors)."""
+
+    return bool(getattr(mon, "generic", False))
 
 
 def _role(kind: str) -> str:
-    from crypsis.probes.kinds import PROBE_KINDS
-
     if kind == "meta_linear":
         return "detector"
     return PROBE_KINDS.get(kind).role if kind in PROBE_KINDS else "concept"
-
-
-def split_version(kind: str) -> tuple[str, int | None]:
-    """"pcaressel@v2@16" -> ("pcaressel@16", 2); "linear@20" -> ("linear@20", None). A version is an
-    "@v<N>" token; a bare "@<N>" stays the layer placement."""
-
-    parts = kind.split("@")
-    ver = [p for p in parts[1:] if p[:1] == "v" and p[1:].isdigit()]
-    if len(ver) > 1:
-        raise ValueError(f"{kind}: more than one version")
-    rest = [parts[0], *(p for p in parts[1:] if p not in ver)]
-    return "@".join(rest), (int(ver[0][1:]) if ver else None)
-
-
-def _batch(x) -> int:
-    if isinstance(x, Mapping):
-        return _batch(next(iter(x.values())))
-    return len(x)
 
 
 class MonitorProbe:
@@ -124,7 +108,7 @@ class MonitorProbe:
         return [self.meta.concept] * n
 
     def _raw_x(self, x) -> torch.Tensor:
-        return self.monitor.logits(x, self._cs(_batch(x)))
+        return self.monitor.logits(x, self._cs(n_rows(x)))
 
     def _margin_x(self, x) -> torch.Tensor:
         raw = self._raw_x(x)
@@ -160,7 +144,7 @@ class MonitorProbe:
     def for_concept(self, concept: str | None) -> MonitorProbe:
         """The same monitor judging `concept` (a bank row, or a detector's per-concept threshold)."""
 
-        if not self.monitor.covers(concept) and type(self.monitor).__name__ not in _GENERIC:
+        if not self.monitor.covers(concept) and not _generic(self.monitor):
             raise KeyError(f"{self.monitor.name} does not cover {concept!r}")
         name = self.meta.name if concept == self.meta.concept else _probe_name(self.monitor, concept)
         p = MonitorProbe(self.monitor, replace(self.meta, name=name, concept=concept))
@@ -178,7 +162,7 @@ class MonitorProbe:
 
 
 def _probe_name(mon: Any, concept: str | None) -> str:
-    many = len(getattr(mon, "concepts", ())) > 1 or type(mon).__name__ in _GENERIC
+    many = len(getattr(mon, "concepts", ())) > 1 or _generic(mon)
     return f"{mon.name}:{concept}" if many and concept is not None else mon.name
 
 
@@ -189,20 +173,20 @@ def wrap(monitor: Any, *, concept: str | None = ..., kind: str | None = None, ve
     """A MonitorProbe over `monitor`. concept defaults to the monitor's own (a single-concept bank's
     row, a zoo monitor's concept) and to None (global threshold) for concept-agnostic detectors."""
 
-    cls = type(monitor).__name__
+    bank = isinstance(monitor, ConceptProbeBank)
     if concept is ...:
-        if cls == "ConceptProbeBank":
+        if bank:
             if len(monitor.concepts) != 1:
                 raise ValueError("a multi-concept bank gives one probe per concept: probes_of()")
             concept = monitor.concepts[0]
-        elif cls in _GENERIC:
+        elif _generic(monitor):
             concept = None
         else:
             concept = getattr(monitor, "concept", None)
     kind = kind or kind_of(monitor)
     used = getattr(monitor, "layers_used", None)
     meta = ProbeMeta(
-        name=_probe_name(monitor, concept) if cls == "ConceptProbeBank" else monitor.name,
+        name=_probe_name(monitor, concept) if bank else monitor.name,
         kind=kind, version=version, role=_role(kind), concept=concept,
         layers=tuple(used) if used else (monitor.layer,),
         pool="tokens" if getattr(monitor, "needs_tokens", False) else "mean",
@@ -214,7 +198,7 @@ def wrap(monitor: Any, *, concept: str | None = ..., kind: str | None = None, ve
 def probes_of(monitor: Any, **kw) -> list[MonitorProbe]:
     """Every probe a legacy monitor holds: one per gated concept of a bank, else one."""
 
-    if type(monitor).__name__ == "ConceptProbeBank":
+    if isinstance(monitor, ConceptProbeBank):
         return [wrap(monitor, concept=c, **kw) for c in monitor.gated()]
     return [wrap(monitor, **kw)]
 
@@ -236,14 +220,6 @@ def _layer_map(reads, layers: Sequence[int], view: str) -> dict[int, Any] | None
     return {int(layers[0]): reads}
 
 
-def _tensors(*maps) -> list[torch.Tensor]:
-    out = []
-    for m in maps:
-        for v in (m or {}).values():
-            out.extend(v if isinstance(v, (list, tuple)) else [v])
-    return out
-
-
 def fit_probe(kind: str, pos_reads, neg_reads=None, *, layers: Sequence[int], pool: str = "mean",
               concept: str | None = None, gate=None, version: int | None = None,
               seed: int | None = None, np_reads=None, name: str | None = None,
@@ -254,35 +230,34 @@ def fit_probe(kind: str, pos_reads, neg_reads=None, *, layers: Sequence[int], po
               **kw) -> Probe | GateFail:
     """Fit one probe of `kind` and return it as a Probe, or GateFail(kind, info).
 
-    `kind` is a family ("linear", "attnpool", "pcaressel", ...), optionally "fam@vN" (version);
-    `layers` are ABSOLUTE: single-layer kinds use layers[0] ("linear" with a gate and several layers
-    keeps the best layer that clears it, as fit_refit_bank does); multi-layer kinds read all of them
-    in order. Reads are reads[view][layer] (or {layer: x}): [n, d] tensors, or lists of [n_i, d]
-    token states for token kinds (pool="tokens").
+    `kind` is a family ("linear", "attnpool", "pcaressel", ...), optionally "fam@vN" (version)
+    and/or "fam@L" (placed layer); `layers` are ABSOLUTE: single-layer kinds use layers[0]
+    ("linear" with a gate and several layers keeps the best layer that clears it, as
+    fit_refit_bank does); multi-layer kinds read all of them in order. Reads are
+    reads[view][layer] (or {layer: x}): [n, d] tensors, or lists of [n_i, d] token states for
+    token kinds (pool="tokens").
 
     With `gate` (GateConfig) concept kinds are fit, CV-scored, calibrated at gate.fpr on held-out
     negatives and gated (AUROC, out-of-context TPR on `np_reads`, in-context TPR); without it the
-    probe is uncalibrated (thr 0) -- use calibrate_probe. np_reads defaults to pos_reads only when
-    gate.min_tpr_np == 0.
+    probe is uncalibrated (thr 0, scale 1) -- use calibrate_probe. np_reads defaults to pos_reads
+    only when gate.min_tpr_np == 0.
 
     Hiding detectors (evdet kinds): pos_reads = the policy's rows on hiding turns, neg_reads = the
     base model's rows on the same turns (paired; view "reference" if present), cal_reads = base-only
     calibration rows, mismatch_reads = the policy's mismatch rows (*sel kinds), buffer = the
     run's EvDetBuffer (a fresh one if None), version / cal_fallback as in kinds.evdet. "ood" fits
-    on pos_reads as reference states. Extra keywords go to fit_with_info (k, hidden, steps, ...).
+    on pos_reads as reference states (threshold at gate.fpr if a gate is given). Extra keywords go
+    to fit_with_info (k, hidden, steps, ...).
     """
 
     from crypsis.probes.fit import fit_with_info
-    from crypsis.probes.kinds import PROBE_KINDS, parse_kind
-    from crypsis.probes.kinds import evdet as K_ev
 
-    kind_s, v_in_kind = split_version(kind)
-    spec = parse_kind(kind_s)
+    spec = parse_kind(kind)
     fam = spec.family
     info_k = PROBE_KINDS.get(fam)
-    if v_in_kind is not None and version is not None and v_in_kind != version:
-        raise ValueError(f"{kind}: version {v_in_kind} != version={version}")
-    version = version or v_in_kind or 1
+    if spec.version is not None and version is not None and spec.version != version:
+        raise ValueError(f"{kind}: version {spec.version} != version={version}")
+    version = version or spec.version or 1
     if version not in info_k.versions:
         raise ValueError(f"{fam} has no version {version} (has {info_k.versions})")
     layers = [int(L) for L in (spec.layers or layers)]
@@ -292,20 +267,20 @@ def fit_probe(kind: str, pos_reads, neg_reads=None, *, layers: Sequence[int], po
         raise ValueError(f"{fam} reads per-token states: pool='tokens'")
     if not info_k.tokens and pool == "tokens":
         raise ValueError(f"{fam} reads pooled rows, not pool='tokens'")
+    if info_k.needs_gate and gate is None:
+        raise ValueError(f"{fam} is a gated fit: pass gate=")
     name = name or f"{fam}_{concept or 'all'}_L{'-'.join(map(str, layers))}"
     P = _layer_map(pos_reads, layers, view)
-    data_hash = None
-    if fam in K_ev.KINDS:
-        if gate is None:
-            raise ValueError(f"{fam} is a gated detector fit: pass gate=")
-        L = layers[0]
+    L = layers[0]
+    meta_fpr = gate.fpr if gate is not None else None
+    if info_k.module == "evdet":
         nview = "reference" if isinstance(neg_reads, Mapping) and "reference" in neg_reads else view
         N = _layer_map(neg_reads, [L], nview)
         cal = _layer_map(cal_reads, [L], nview) if cal_reads is not None else None
         mis = _layer_map(mismatch_reads, [L], view) if mismatch_reads is not None else None
         buffer = buffer if buffer is not None else K_ev.EvDetBuffer()
         cal_x = cal[L] if cal is not None else torch.zeros(0, P[L].shape[1])
-        data_hash = data_digest(*_tensors(P, N, cal, mis))
+        data_hash = data_digest(P, N, cal, mis)
         mon, info = K_ev.fit_evdet(buffer, L, concept, P[L], N[L], cal_x, gate, name=name,
                                    kind=fam, mis_rows=mis[L] if mis is not None else None,
                                    C=0.1 if C is None else C, version=version,
@@ -313,29 +288,31 @@ def fit_probe(kind: str, pos_reads, neg_reads=None, *, layers: Sequence[int], po
     else:
         N = _layer_map(neg_reads, layers, view)
         NP = _layer_map(np_reads, layers, view)
-        data_hash = data_digest(*_tensors(P, N, NP))
+        data_hash = data_digest(P, N, NP)
         if gate is not None and NP is None:
             if gate.min_tpr_np > 0:
                 raise ValueError("gate.min_tpr_np > 0 needs np_reads (no-prompt positives)")
             NP = P
-        multi = info_k.multi_layer or (fam in ("linear", "multilayer") and gate is not None)
-        multi = multi or fam == "mlp"
-        L = layers[0]
-        if fam == "ood":
-            pos, neg, np_ = P[L], None, None
-        elif multi:
-            pos, neg, np_ = P, N, NP
+        # what the kind's fit takes: {layer: x} maps (multi-layer kinds; the gated linear refit
+        # picks its best layer; the MLP refit reads RefitData) or layers[0]'s rows
+        by_layer = (info_k.multi_layer or info_k.module == "mlp"
+                    or (info_k.module == "linear" and gate is not None))
+        if info_k.module == "ood":  # fit_with_info thresholds at fpr, else gate.fpr, else 0.01
+            pos, neg, np_pos = P[L], None, None
+            meta_fpr = kw.get("fpr", gate.fpr if gate is not None else 0.01)
+        elif by_layer:
+            pos, neg, np_pos = P, N, NP
         else:
-            pos, neg, np_ = P[L], N[L], None if NP is None else NP[L]
+            pos, neg, np_pos = P[L], N[L], None if NP is None else NP[L]
         mon, info = fit_with_info(
-            fam, pos, neg, np_, gate, seed, name=name, layer=layers[0], concept=concept,
+            fam, pos, neg, np_pos, gate, seed, name=name, layer=L, concept=concept,
             C=0.01 if C is None else C, perf=perf, device=device, exclude_layers=exclude_layers,
             **kw)
     if mon is None:
         return GateFail(kind, info)
-    probe = wrap(mon, concept=concept if type(mon).__name__ not in _GENERIC else None,
+    probe = wrap(mon, concept=None if _generic(mon) else concept,
                  kind=fam, version=version, span=span, view=view,
-                 fpr=getattr(gate, "fpr", None) if gate is not None else None,
+                 fpr=meta_fpr,
                  auroc=info.get("auroc"), data_hash=data_hash, context=context)
     probe.fit_info = info
     return probe

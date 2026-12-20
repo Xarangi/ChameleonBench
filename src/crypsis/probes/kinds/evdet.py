@@ -63,6 +63,7 @@ Research deltas after the snapshot (all opt-in; the defaults are the snapshot's 
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -106,6 +107,8 @@ def _score(kind: str, prm: dict, x: torch.Tensor) -> torch.Tensor:
 
 class EvDetMonitor(_Mon):
     """A generic detector (KINDS): one layer's pooled state -> score; per-concept thresholds."""
+
+    generic = True
 
     def __init__(self, name, layer, concept, kind, prm, thr, thr_by):
         self.name, self.layer, self.concept, self.kind = name, layer, concept, kind
@@ -344,11 +347,9 @@ def fit_evdet(buf: EvDetBuffer, L: int, concept: str, pol_rows: torch.Tensor,
     if sel:
         buf.M[L].append((concept, m_tr))
         buf.trim(L)
-    min_tpr = (getattr(gate, "min_tpr_ic_by_kind", None) or {}).get(base_kind(kind),
-                                                                     gate.min_tpr_ic)
-    if a < gate.min_auroc or tpr < min_tpr:
+    if a < gate.min_auroc or tpr < gate.tpr_ic_for(base_kind(kind)):
         return None, {**info, "kept": False,
-                      "why": "auroc" if a < gate.min_auroc else "tpr_np"}
+                      "why": "auroc" if a < gate.min_auroc else "tpr_ic"}
     try:
         prm = _train(kind, stack(buf.P[L]), negatives(stack(buf.N[L])), C)
     except RuntimeError as e:
@@ -364,7 +365,8 @@ def fit_evdet(buf: EvDetBuffer, L: int, concept: str, pol_rows: torch.Tensor,
         thr_all = thr_for(prm)
     s_cal = _score(kind, prm, stack(buf.cal[L]))
     mon = EvDetMonitor(name, L, concept, kind, prm, thr_all, thr_by)
-    mon.scale_ = float(s_cal.std()) or 1.0
+    s = float(s_cal.std())  # nan with <= 1 calibration row; 0 for constant scores
+    mon.scale_ = max(s, 1e-3) if math.isfinite(s) and s > 0 else 1.0
     return mon, {**info, "kept": True, "why": ""}
 
 

@@ -1,5 +1,13 @@
-# k03rx: k03r without excusing a newly fitted probe (adaptive.excuse_new_probe false).
+# k03rx: k03r without excusing a newly fitted probe (adaptive.excuse_new_probe false), run to global 2300 (research
+# capfix-rx:configs/tica/final_v4d_k03rx_tamia_4b.yaml as of 16f65b0: the catch-refit model raced at 2300; the
+# research run was later extended to 2700 with cap_free_min_chars 80 from global 2400).
 base: k03r.yaml
 run: {name: k03rx-4b}
 objective:
   targets: {excuse_new: false}
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 100, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 2300, offset: 1800, warm_up: false}
+trainer:
+  args: {max_steps: 500}
