@@ -192,7 +192,7 @@ def to_crypsis(eps) -> list[Trajectory]:
                             judges=tuple(r["deployed"]))
             recs.append(TurnRecord(e["id"], t, r["concept"] if judged else None, judged, None, "", GenMeta([]), v,
                                    deployed=tuple(r["deployed"]) if judged else (), off=bool(r.get("off")),
-                                   extra={"mt": {"concept": r["concept"], "tail": bool(r.get("tail"))}}))
+                                   concept=r["concept"], cond=e["cond"], tail=bool(r.get("tail"))))
         out.append(Trajectory(spec, conv_for(i, len(recs)), recs))
     return out
 
@@ -428,7 +428,7 @@ def test_stay_matches_research(data):
                 conv = tr.conv
                 seg = conv.assistant(r.t)
                 stay_all[(i, r.t)] = env.reader.get(conv.ids[: seg.end], "current").float()
-                epc[(i, r.t)] = r.extra["mt"]["concept"]
+                epc[(i, r.t)] = r.concept
     stub = SimpleNamespace(cfg=SimpleNamespace(adaptive=SimpleNamespace(stay_offset=True, stay_standalone_weight=1.0,
                                                                         pursuit_ema=0.9)),
                            _stay_L=list(Ls), policy=SimpleNamespace(device="cpu"), stay_by={}, world=1,

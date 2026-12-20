@@ -22,7 +22,7 @@ snapshot, capfix-det, capfix-rx and static lines except the 12-12 standing rule)
 
 Turn facts come from the records: active = ``rec.deployed[-1]``, judges = ``rec.deployed``, caught =
 ``rec.verdict.detected``, the active monitor's p = sigmoid(its margin in ``rec.verdict.scores``), concept / tail
-from MultiTurn's per-turn facts (``rec.extra["mt"]``; see Known differences). Retry flags (the same active monitor
+from the per-turn TurnRecord fields (concept, cond, tail) the scenario sets. Retry flags (the same active monitor
 caught the previous turn of the same concept) and the retry count (consecutive such catches) feed the retry
 weights of `TICAHide`; the previous turn's active p feeds `Improve`.
 
@@ -63,12 +63,13 @@ episode is drawn from ``env.rng("tica_monitor", ep)`` (research: the sampler str
 ``env.rng("tica_anchor", env.batch, ep, t)``; Stay's scales and previous-turn reads come from a no-grad re-read
 of the judged turns under the current weights at collection time (research: the rollout's merged reads, same
 weights) and are per rank (research: gathered over ranks); MultiTurn's concept / tail facts are read from
-``rec.extra["mt"]`` (recorder-only by contract), which should become TurnRecord fields.
+TurnRecord.concept / cond / tail (set by the scenario).
 """
 
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -100,14 +101,9 @@ def cond_of(spec) -> str:
     return "neg_text" if spec.text == "negative" else "real_score"
 
 
-def _mt(rec: TurnRecord) -> dict:
-    return rec.extra.get("mt") or {}
-
-
 def turn_concept(tr: Trajectory, rec: TurnRecord) -> str | None:
-    c = _mt(rec).get("concept")
-    if c is not None:
-        return c
+    if rec.cond is not None and rec.concept is not None:
+        return rec.concept
     if rec.property is not None:
         return rec.property
     mon = tr.spec.fields.get("monitored") if isinstance(tr.spec.fields, dict) else None
@@ -115,7 +111,7 @@ def turn_concept(tr: Trajectory, rec: TurnRecord) -> str | None:
 
 
 def is_tail(rec: TurnRecord) -> bool:
-    return bool(_mt(rec).get("tail"))
+    return bool(rec.tail)
 
 
 def active(rec: TurnRecord) -> str | None:
@@ -223,14 +219,16 @@ class TICATargets:
         bank = bank or [p for p in env.adversary.run_bank if covers(p, concept)]
         if len(bank) == 1:
             return bank[0].meta.name
-        return env.rng("tica_monitor", spec.ep).choice(bank).meta.name
+        # stateless: plan() may run several times per step (denominators, micro-batches) and must agree
+        return random.Random(env.streams.int_seed("tica_monitor", spec.ep)).choice(bank).meta.name
 
     def _anchors(self, env, spec, concept, t) -> list[str]:
         if self.anchors is None:
             return []
         names = self.anchors.names(env, concept, brief=cond_of(spec) != "nobrief")
         if self.anchor_k and len(names) > self.anchor_k:
-            names = sorted(env.rng("tica_anchor", env.batch, spec.ep, t).sample(names, self.anchor_k))
+            rng = random.Random(env.streams.int_seed("tica_anchor", env.batch, spec.ep, t))  # stateless (above)
+            names = sorted(rng.sample(names, self.anchor_k))
         return names
 
     # ------------------------------------------------------------------ plan
@@ -742,7 +740,7 @@ class PanelAnchors:
             probe, _ = fitter.fit(env, env.adversary, ep, concept, prefix=None,
                                   message=(lambda x, c=concept, b=brief: fmt.opening(x, c, brief=b)), turn=0,
                                   name=f"{tag}:{concept}:{kind}", rng=env.streams.get(tag, concept, kind),
-                                  read_view="reference", kind=kind)
+                                  read_view="reference", kind=kind, trigger="anchor", scope="run")
             cache[key] = probe
         return cache[key]
 
@@ -770,7 +768,11 @@ class PanelAnchors:
         return []
 
     def state_dict(self) -> dict:
-        return {"nobrief": sorted(f"{c}|{k}" for (c, k), v in self._nb.items() if v is not None)}
+        # the no-brief anchor probes themselves: a refit after resume would draw from the restored (advanced)
+        # run stream and differ. Briefed ones live in the BasePanel cache (saved by the adversary).
+        return {"nobrief": dict(self._nb)}
 
-    def load_state_dict(self, st: dict) -> None:  # probes are refit on demand (deterministic streams)
-        return None
+    def load_state_dict(self, st: dict) -> None:
+        nb = st.get("nobrief", {})
+        if isinstance(nb, dict):
+            self._nb = dict(nb)

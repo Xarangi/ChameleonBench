@@ -68,7 +68,7 @@ class Panel:
     def __call__(self, rec, ep) -> None:
         if not (rec.judged or rec.off) or self.env is None:
             return
-        prop = rec.property if rec.property is not None else rec.extra.get("mt", {}).get("concept")
+        prop = rec.property if rec.property is not None else rec.concept
         use = [p for p in self.probes if p.meta.concept in (None, prop)]
         if not use:
             return

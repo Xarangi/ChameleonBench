@@ -112,7 +112,8 @@ class Judge:
                     m = float(p.margin(reads).reshape(-1)[0])
                     raw = float(p.raw(reads).reshape(-1)[0])
                 row.append(MonitorScore(p.meta.name, m, p.meta.thr, m > 0, raw,
-                                        p.meta.layers[0] if p.meta.layers else None, p.meta.role))
+                                        p.meta.layers[0] if p.meta.layers else None, p.meta.role,
+                                        getattr(p.meta, "kind", None), getattr(p.meta, "version", None)))
             out.append(row)
         return out
 

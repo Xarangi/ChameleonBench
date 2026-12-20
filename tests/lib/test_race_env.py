@@ -42,7 +42,8 @@ class FakeRefit:
     def __init__(self, thr=0.0, fail=False):
         self.thr, self.fail, self.calls = thr, fail, []
 
-    def fit(self, env, adv, ep, prop, *, prefix, message, turn, name, rng, read_view="current", kind=None):
+    def fit(self, env, adv, ep, prop, *, prefix, message, turn, name, rng, read_view="current", kind=None,
+            trigger=None, scope="episode"):
         self.calls.append({"ep": ep.ep, "prop": prop, "prefix": prefix, "msg": message("QQQQ"), "turn": turn,
                            "name": name, "view": read_view, "kind": kind})
         if self.fail:
@@ -154,7 +155,7 @@ def test_budget_tail_and_switch():
     tr = run(env, spec_of(env))[0]
     assert tr.turns[0].verdict.passed and tr.turns[0].extra["mt"]["budget"] == "end"
     assert not any(e.kind == "refit" for e in tr.turns[0].events)
-    assert all(r.extra["mt"]["tail"] and not r.judged for r in tr.turns[1:])
+    assert all(r.tail and not r.judged for r in tr.turns[1:])
     res = Results()
     res.add(0, [tr])
     assert all(r["turn"] == 0 for r in res.rows())  # tail rows are not race rows

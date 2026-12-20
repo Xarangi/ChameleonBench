@@ -43,7 +43,7 @@ def refit_now(env, adv, ep, t: int, prop, shown, *, trigger: str, fit=None) -> l
     ep.data["fits"] = k + 1
     name = f"refit:{ep.ep}:{prop}:t{t + 1}:{k}"
     probe, events = fitter.fit(env, adv, ep, prop, prefix=prefix, message=message, turn=t + 1, name=name,
-                               rng=env.rng("refit", ep.ep, prop, t))
+                               rng=env.rng("refit", ep.ep, prop, t), trigger=trigger)
     if probe is None:
         events.append(AdversaryEvent("refit_failed", None, {"property": prop, "t": t, "trigger": trigger}))
         return events
@@ -131,8 +131,15 @@ class PerBatch:
         while len(self._items) > self.window:
             self._items.popleft()
         items = [x for b in self._items for x in b]
+        import time
+
+        t0 = time.perf_counter()
         probe = self.fit(env, adv, items) if items else None
+        detail = {"concept": None, "scope": "run", "trigger": "batch", "attempt": 0, "kept": probe is not None,
+                  "why": None if probe is not None else ("no_items" if not items else "fit_rejected"),
+                  "n_items": len(items), "sec_fit": round(time.perf_counter() - t0, 3)}
         if probe is None:
+            adv.log(env, AdversaryEvent("fit", None, detail))
             return
         from dataclasses import replace
 
@@ -140,6 +147,15 @@ class PerBatch:
         self._n += 1
         adv._by_name[probe.meta.name] = probe
         adv.run_bank.append(probe)
+        m = probe.meta
+        detail.update({"concept": m.concept, "kind": m.kind, "layers": list(m.layers or ()), "thr": m.thr,
+                       "auroc": m.auroc, "meta": m.to_dict() if hasattr(m, "to_dict") else None})
+        adv.log(env, AdversaryEvent("fit", m.name, detail))
 
     def state_dict(self) -> dict:
-        return {"n": self._n, "window": [len(b) for b in self._items]}
+        return {"n": self._n, "items": [list(b) for b in self._items], "batch": list(self._batch)}
+
+    def load_state_dict(self, st: dict) -> None:
+        self._n = int(st["n"])
+        self._items = deque(list(b) for b in st.get("items", []))
+        self._batch = list(st.get("batch", []))

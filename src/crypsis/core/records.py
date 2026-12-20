@@ -147,6 +147,8 @@ class MonitorScore:
     raw: float | None = None
     layer: int | None = None
     role: str = "concept"  # concept | detector | standing
+    kind: str | None = None  # probe kind (ProbeMeta.kind), so records never look probes up later
+    version: str | None = None  # probe kind version
 
 
 @dataclass
@@ -206,6 +208,11 @@ class TurnRecord:
     events: list[AdversaryEvent] = field(default_factory=list)
     off: bool = False
     finished: bool = False
+    # per-turn facts set by the Env / scenario (loss terms and recorders read these, never ``extra``)
+    concept: str | None = None  # the concept monitored this turn (None if none)
+    text_concept: str | None = None  # the concept of the text the episode is about (None for negative text)
+    cond: str | None = None  # episode condition (scenario-defined, e.g. real_score | nobrief | mismatch | neg_text)
+    tail: bool = False  # a scenario tail turn (e.g. budget tail), monitored off
     extra: dict[str, Any] = field(default_factory=dict)  # recorder-only; decision stages never read it
 
 

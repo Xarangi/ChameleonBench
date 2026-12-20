@@ -116,8 +116,11 @@ class StepHooks:
             reqs = term.requests(batch, items)
             res = reader.read(reqs, grad=True)
             ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
-            self._metrics["train"][f"crypsis/{term.name}"].append(float(ls.sum.detach()) / max(1, ls.count))
-            part = w * ls.sum * scale / inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0) / ga
+            cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
+            acc = self.__dict__.setdefault("_cx_loss_acc", {})  # flushed per step by CrypsisMixin
+            acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
+            acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
+            part = w * ls.sum * scale / cnt / ga
             if not part.requires_grad:
                 continue
             gs = torch.autograd.grad(part, params, allow_unused=True)

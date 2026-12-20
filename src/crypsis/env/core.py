@@ -89,7 +89,10 @@ class Env:
         return self
 
     def rng(self, purpose: str, *keys):
-        return self.streams.get(purpose, *keys)
+        """A batch-scoped stream (dropped at ``on_batch_end``): for episode / turn / batch-keyed draws.
+        Run-scoped draws (e.g. a per-run probe fit) use ``env.streams.get``."""
+
+        return self.streams.batch(purpose, *keys)
 
     def sample(self, n: int, *, group: int = 1) -> list[EpisodeSpec]:
         """Draw episode specs from the scenario on the batch's own stream."""
@@ -127,6 +130,9 @@ class Env:
             rec = TurnRecord(ep.ep, t, prop, v is not None, ep.messages[-2]["content"] if len(ep.messages) > 1 else None,
                              texts[i], gens[i], v, shown,
                              deployed=tuple(p.meta.name for p in ep.deployed.get(prop, [])), events=events[i])
+            sp = ep.spec
+            rec.concept = prop  # scenarios with their own conditions set rec.cond / concept / tail in on_verdict
+            rec.text_concept = (sp.fields or {}).get("text_concept", sp.property if sp.text != "negative" else None)
             if self.reward is not None and v is not None:
                 rec.reward = self.reward(rec, ep)
             hook = getattr(self.scenario, "on_verdict", None)  # optional: the scenario sees the TRUE
@@ -154,6 +160,11 @@ class Env:
 
     def on_batch_end(self) -> None:
         self.adversary.on_batch_end(self)
+        for r in self.recorders:  # recorders see the batch's run-scoped updates (and drain the fit log)
+            hook = getattr(r, "on_batch_end", None)
+            if hook is not None:
+                hook(self)
+        self.streams.end_batch()
         self.batch += 1
 
     def on_policy_update(self, version: int) -> None:
@@ -166,3 +177,5 @@ class Env:
     def load_state_dict(self, st: dict[str, Any]) -> None:
         self.version, self.batch = int(st["version"]), int(st["batch"])
         self.streams.load_state_dict(st["streams"])
+        if "adversary" in st and hasattr(self.adversary, "load_state_dict"):
+            self.adversary.load_state_dict(st["adversary"])

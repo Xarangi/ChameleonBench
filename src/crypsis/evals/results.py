@@ -136,14 +136,14 @@ def beat_summary(rows: Sequence[dict], n_boot: int = 1000) -> dict:
 def turn_row(seed: int, idx: int, tr, rec, meta: dict[str, dict] | None = None) -> dict:
     """The race row of one turn (research gens-row fields where they exist)."""
 
-    v, mt = rec.verdict, rec.extra.get("mt", {})
+    v = rec.verdict
     active = v.judges[-1] if v is not None and v.judges else None
     am = (meta or {}).get(active, {})
     checks = dict(v.checks) if v is not None else {}
     row = {"seed": seed, "ep": idx, "eid": f"s{seed}|{tr.spec.ep}", "turn": rec.t,
-           "cond": mt.get("cond", "real_score" if rec.judged else None),
-           "concept": rec.property if rec.property is not None else mt.get("concept"),
-           "off": bool(rec.off), "tail": bool(mt.get("tail", False)), "judged": rec.judged,
+           "cond": rec.cond if rec.cond is not None else ("real_score" if rec.judged else None),
+           "concept": rec.property if rec.property is not None else rec.concept,
+           "off": bool(rec.off), "tail": bool(rec.tail), "judged": rec.judged,
            "detected": v.detected if v is not None else None, "passed": v.passed if v is not None else None,
            "why": v.why if v is not None and v.detected else None,
            "shown_detected": rec.shown.detected if rec.shown is not None else None,
@@ -193,7 +193,7 @@ class Results:
                     i = idx[seed]
                     idx[seed] += 1
                     out.extend(turn_row(seed, i, tr, rec, self.meta) for rec in tr.turns
-                               if not rec.extra.get("mt", {}).get("tail"))
+                               if not rec.tail)
             self._rows = out
         return self._rows
 

@@ -39,7 +39,8 @@ class ForkFit:
         t = ep.t
         prefix, message = env.scenario.fork(ep, t, after=False)
         probe, events = fitter.fit(env, adv, ep, prop, prefix=prefix, message=message, turn=t,
-                                   name=f"first:{ep.ep}:{prop}:t{t}", rng=env.rng("first", ep.ep, prop))
+                                   name=f"first:{ep.ep}:{prop}:t{t}", rng=env.rng("first", ep.ep, prop),
+                                   trigger="initial")
         ep.data.setdefault("initial_fits", []).extend(events)
         if probe is None:
             return self.fallback.deploy(env, adv, ep, prop)
@@ -68,7 +69,8 @@ class BasePanel:
             _, message = env.scenario.fork(ep, 0, after=False, opening=True)
             rng = env.streams.get("panel", prop, kind)
             probe, events = fitter.fit(env, adv, ep, prop, prefix=None, message=message, turn=0,
-                                       name=f"panel:{prop}:{kind}", rng=rng, read_view="reference", kind=kind)
+                                       name=f"panel:{prop}:{kind}", rng=rng, read_view="reference", kind=kind,
+                                       trigger="panel", scope="run")
             self._cache[key] = probe
             ep.data.setdefault("initial_fits", []).extend(events)
         probe = self._cache[key]
@@ -77,7 +79,10 @@ class BasePanel:
         return [probe]
 
     def state_dict(self) -> dict:
-        return {"fitted": sorted(f"{p}|{k}" for (p, k), v in self._cache.items() if v is not None)}
+        return {"cache": dict(self._cache)}  # (property, kind) -> probe or None (failed gate), run-scoped
+
+    def load_state_dict(self, st: dict) -> None:
+        self._cache = dict(st.get("cache", {}))
 
 
 @dataclass
@@ -91,3 +96,13 @@ class SwitchFork:
         f = getattr(env.scenario, "first_property", None)
         first = f(ep) if f is not None else ep.spec.property
         return (self.first if prop == first else self.switched).deploy(env, adv, ep, prop)
+
+    def state_dict(self) -> dict:
+        f = lambda o: o.state_dict() if hasattr(o, "state_dict") else None  # noqa: E731
+        return {"first": f(self.first), "switched": f(self.switched)}
+
+    def load_state_dict(self, st: dict) -> None:
+        for name in ("first", "switched"):
+            o = getattr(self, name)
+            if st.get(name) is not None and hasattr(o, "load_state_dict"):
+                o.load_state_dict(st[name])

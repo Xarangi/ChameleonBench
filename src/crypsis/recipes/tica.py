@@ -253,7 +253,7 @@ class TICARecipe:
                          cumulative=self.cumulative, off_role="off" if self.off_match_weight > 0 else "match",
                          panel=tuple(panel_probes) if self.panel_weight > 0 else (), anchors=anchors,
                          anchor_k=self.anchor_k)
-        callbacks, stateful = [], {}
+        callbacks, stateful = [], ({"panel_anchors": anchors} if anchors is not None else {})
         mult = None
         if cap is not None:
             src, cap_terms, cap_cbs = cap

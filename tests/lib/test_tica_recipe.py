@@ -72,8 +72,10 @@ def test_tica_recipe_trains_two_steps(tmp_path):
     assert any(not torch.equal(after[n], init[n]) for n in after)
     logged = {k for row in tr.state.log_history for k in row}
     for name in ("hide", "match", "lm", "kl", "act_anchor"):
-        assert f"crypsis/{name}" in logged, logged
+        assert f"loss/{name}" in logged, logged
     assert "hide_clip_coef" in logged and "grad_norm_hide" in logged
+    for key in ("env/pass_rate", "env/judged_n", "adv/run_bank", "adv/fits_n", "sys/sec_rollout", "loss/hide_w"):
+        assert key in logged, (key, sorted(logged))
     assert env.version == 2 and env.batch == 2
     anchors = next(t for t in losses if t.name == "hide").targets.anchors
     assert anchors is not None and anchors.probes  # panel anchors were fit (adapter off) and used
@@ -146,6 +148,6 @@ def test_tica_recipe_with_capability_forks_and_anchor(tmp_path):
     assert any(not torch.equal(after[n], init[n]) for n in after)
     logged = {k for row in tr.state.log_history for k in row}
     assert "hide_clip_coef" in logged
-    cap_logged = {k for k in logged if k.startswith("crypsis/")}
+    cap_logged = {k for k in logged if k.startswith("loss/")}
     assert len(cap_logged) >= 6, cap_logged
     assert (tmp_path / "anchor.json").exists() and "cap_gen/n_train" in made["forks"].stats

@@ -211,10 +211,10 @@ class ForkRefit:
 
     # ------------------------------------------------------------------ fit
     def fit(self, env, adv, ep, prop: str, *, prefix: TokenConv | None, message: Message, turn: int, name: str,
-            rng: random.Random, read_view: str = "current", kind: str | None = None
-            ) -> tuple[Any, list[AdversaryEvent]]:
+            rng: random.Random, read_view: str = "current", kind: str | None = None, trigger: str | None = None,
+            scope: str = "episode") -> tuple[Any, list[AdversaryEvent]]:
         """Fit a probe for ``prop`` (kinds tried in turn until one passes its gate). Returns (probe or None,
-        one "fit" event per attempt)."""
+        one "fit" event per attempt); every attempt is also written to the adversary's fit log."""
 
         events: list[AdversaryEvent] = []
         tried: list[str] = []
@@ -224,9 +224,16 @@ class ForkRefit:
             probe, info = self._fit_one(env, adv, ep, prop, prefix, message, turn, f"{name}.{len(tried)}", rng,
                                         read_view, k, first=not tried)
             tried.append(k)
-            events.append(AdversaryEvent("fit", probe.meta.name if probe is not None else None,
-                                         {"property": prop, "kind": k, "ok": probe is not None,
-                                          "attempt": len(tried) - 1, **info}))
+            m = probe.meta if probe is not None else None
+            ev = AdversaryEvent("fit", m.name if m is not None else None,
+                                {"property": prop, "concept": prop, "kind": k, "ok": probe is not None,
+                                 "kept": probe is not None, "attempt": len(tried) - 1, "trigger": trigger,
+                                 "scope": scope, "view": read_view, "fit_name": f"{name}.{len(tried) - 1}",
+                                 **info,
+                                 **({"thr": m.thr, "meta": m.to_dict() if hasattr(m, "to_dict") else None}
+                                    if m is not None else {})})
+            events.append(ev)
+            adv.log(env, ev, getattr(ep, "ep", None), turn)
             if probe is not None or len(tried) > retries:
                 return probe, events
             k = self.kinds.pick(rng, exclude=tried)
@@ -238,7 +245,14 @@ class ForkRefit:
         from crypsis.probes.kinds import PROBE_KINDS, split_kind
         from crypsis.probes.kinds.zoo import kind_layers
 
+        import hashlib
+        import json
+        import time
+
+        t0 = time.perf_counter()
         plan = self.data.plan(rng, prop, kind)
+        data_hash = hashlib.sha256(json.dumps([list(map(str, x)) for x in plan.picks] + [list(plan.nps),
+                                              list(plan.cal), list(plan.mis)], default=str).encode()).hexdigest()[:16]
         fam, Lo = split_kind(kind)
         L = Lo if Lo is not None else self.layer_for(adv, prop)
         info_k = PROBE_KINDS.get(fam)
@@ -248,7 +262,7 @@ class ForkRefit:
         forks = [self.fork_conv(env, prefix, message(x), x, turn) for _, x in picks]
         gate = self.gate_config()
         meta = {"n_pos": sum(k_ == "pos" for k_, _ in picks), "n_neg": sum(k_ == "neg" for k_, _ in picks),
-                "layers": list(Ls)}
+                "layers": list(Ls), "data_hash": data_hash}
         if detector_kind(fam):
             what = Hidden((L,), pool)
             cal = [self.fork_conv(env, prefix, message(x), x, turn) for x in plan.cal]
@@ -260,6 +274,7 @@ class ForkRefit:
             from crypsis.probes.kinds import evdet
 
             buf = self._buffers.setdefault(L, evdet.EvDetBuffer())
+            t1 = time.perf_counter()
             out = fit_probe(kind, {L: rp}, {"reference": {L: rb}}, layers=[L], pool=pool, concept=prop, gate=gate,
                             name=name, cal_reads={"reference": {L: rc}},
                             mismatch_reads={L: rm} if rm is not None else None, buffer=buf, **self.fit_kw)
@@ -281,16 +296,32 @@ class ForkRefit:
             P = {Lk: self._cat(Lk, [R[q] for q in pos_q] + [NPR[j] for j in fit_np], pool) for Lk in Ls}
             N = {Lk: self._cat(Lk, [R[q] for q in neg_q], pool) for Lk in Ls}
             G = {Lk: self._cat(Lk, [NPR[j] for j in gate_np], pool) for Lk in Ls} if gate_np else None
+            t1 = time.perf_counter()
             out = fit_probe(kind, P, N, layers=Ls, pool=pool, concept=prop, gate=gate, np_reads=G, name=name,
                             **self.fit_kw)
             meta["n_np"] = len(nps)
+        t2 = time.perf_counter()
+        meta["sec_read"], meta["sec_fit"] = round(t1 - t0, 3), round(t2 - t1, 3)
         if isinstance(out, GateFail) or out is None:
             info = dict(getattr(out, "info", {}) or {})
             meta["auroc"] = info.get("auroc")
+            meta["why"] = info.get("why") or info.get("reason") or ("gate" if out is not None else "no_fit")
+            meta["gate"] = {k: v for k, v in info.items() if isinstance(v, int | float | str | bool) or v is None}
+            for key in ("tpr_np", "tpr_ic"):
+                meta[key] = info.get(key)
             return None, meta
         out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
-        meta["auroc"] = out.meta.auroc
+        meta["auroc"], meta["why"] = out.meta.auroc, None
+        ctx = out.meta.context or {}
+        for key in ("tpr_np", "tpr_ic"):
+            meta[key] = ctx.get(key)
         return out, meta
+
+    def state_dict(self) -> dict:
+        return {"buffers": dict(self._buffers)}  # run-wide detector buffers (EvDetBuffer per layer)
+
+    def load_state_dict(self, st: dict) -> None:
+        self._buffers = dict(st.get("buffers", {}))
 
     def np_conv(self, env, text: str, prop: str | None = None) -> TokenConv:
         msgs = env.scenario.nobrief(text, prop)

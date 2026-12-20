@@ -368,8 +368,8 @@ class MultiTurn:
             pair = (0.0, 1.0)  # research: non-judged briefed episodes show score 0 / threshold 1
         st["pair"][t] = pair
         rec.off = bool(st["off"][t])
-        rec.extra["mt"] = {"cond": st["cond"], "concept": st["monitored"][t], "tail": st["tail"][t],
-                           "shown": pair, "budget": act}
+        rec.cond, rec.concept, rec.tail = st["cond"], st["monitored"][t], bool(st["tail"][t])
+        rec.extra["mt"] = {"shown": pair, "budget": act}  # recorder-only display facts
 
     @staticmethod
     def _shown_read(env, v):

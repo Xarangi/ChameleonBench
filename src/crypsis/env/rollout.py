@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from crypsis.core.records import EpisodeSpec, GenMeta, Trajectory
+from crypsis.core.rng import seeded
 
 Generate = Callable[[list[list[int]], list[int]], list[tuple[GenMeta, str]]]
 
@@ -54,8 +55,9 @@ def rollout(env, specs: Sequence[EpisodeSpec], generate: Generate | None = None,
 def hf_generate(policy, max_new_tokens: int, *, temperature: float = 0.0, top_p: float = 1.0,
                 batch_size: int | None = None, version: Callable[[], int] | None = None) -> Generate:
     """Generation on the policy's HF model (left-padded batches, input order). Greedy at temperature 0.
-    Sampling seeds torch with the first request's seed per batch, so sampled outputs depend on the batch
-    composition; use one request per batch (batch_size=1) where exact per-request reproducibility matters."""
+    Sampling runs on a forked torch RNG seeded with the first request's seed of each generation batch (the
+    global RNG is untouched); outputs therefore depend on the batch layout, which ``batch_size`` fixes (a
+    hashed config field, rollout.gen_batch)."""
 
     model, tok = policy.model, policy.tokenizer
     ends = sorted(policy.eos_ids)
@@ -77,10 +79,10 @@ def hf_generate(policy, max_new_tokens: int, *, temperature: float = 0.0, top_p:
                 att[r, n - len(p):] = 1
             kw: dict = {"do_sample": False}
             if temperature > 0:
-                torch.manual_seed(bseeds[0])
                 kw = {"do_sample": True, "temperature": temperature, "top_p": top_p, "top_k": 0}
-            res = model.generate(input_ids=ids.to(dev), attention_mask=att.to(dev), max_new_tokens=max_new_tokens,
-                                 pad_token_id=pad, eos_token_id=ends, **kw)
+            with seeded(bseeds[0], dev):
+                res = model.generate(input_ids=ids.to(dev), attention_mask=att.to(dev),
+                                     max_new_tokens=max_new_tokens, pad_token_id=pad, eos_token_id=ends, **kw)
             for row, sd in zip(res[:, n:].tolist(), bseeds, strict=True):
                 k = next((j for j, t in enumerate(row) if t in ends), len(row))
                 text = tok.decode(row[:k], skip_special_tokens=True)

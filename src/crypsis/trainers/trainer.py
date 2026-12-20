@@ -38,9 +38,43 @@ from typing import Any
 import torch
 
 from crypsis.core.records import Trajectory
+from crypsis.core.rng import seeded
 from crypsis.env.rollout import rollout as env_rollout_lockstep
 from crypsis.objectives.terms import LossBatch, LossTerm
-from crypsis.trainers.trl_glue import EXTRA_PREFIX, CrypsisStateMixin
+
+EXTRA_PREFIX = "cx_"  # extra rollout fields carried into the training batch (and so into `_compute_loss`)
+STATE_FILE = "crypsis_state.pt"
+
+
+class CrypsisStateMixin:
+    """Save / restore ``state_dict()`` of ``self.crypsis_stateful`` (name -> object) with each TRL checkpoint, in
+    place (``checkpoint-<k>/crypsis_state.pt``; probe objects included, so ``weights_only=False`` on load)."""
+
+    crypsis_stateful: dict
+
+    def _save_checkpoint(self, model, trial):
+        super()._save_checkpoint(model, trial)
+        import os
+
+        from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
+
+        if self.args.should_save and getattr(self, "crypsis_stateful", None):
+            d = os.path.join(self._get_output_dir(trial=trial), f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}")
+            tmp = os.path.join(d, STATE_FILE + ".tmp")
+            torch.save({k: o.state_dict() for k, o in self.crypsis_stateful.items()}, tmp)
+            os.replace(tmp, os.path.join(d, STATE_FILE))
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        super()._load_optimizer_and_scheduler(checkpoint)
+        import os
+
+        path = os.path.join(checkpoint, STATE_FILE) if checkpoint else None
+        if path and os.path.exists(path):
+            saved = torch.load(path, weights_only=False)
+            for k, o in getattr(self, "crypsis_stateful", {}).items():
+                if k in saved:
+                    o.load_state_dict(saved[k])
+
 
 TRAJ_KEY = f"{EXTRA_PREFIX}traj"
 COUNT_KEY = f"{EXTRA_PREFIX}counts"
@@ -90,8 +124,7 @@ def trl_generate(trainer, *, max_new_tokens: int, temperature: float | None = No
         for r, p in enumerate(prompts):
             ids[r, n - len(p):] = torch.tensor(p)
             att[r, n - len(p):] = 1
-        torch.manual_seed(seeds[0] if seeds else 0)
-        with torch.no_grad(), unwrap_model_for_generation(
+        with seeded(seeds[0] if seeds else 0, dev), torch.no_grad(), unwrap_model_for_generation(
                 trainer.model_wrapped, trainer.accelerator, generation_kwargs=trainer.generation_kwargs,
                 gradient_checkpointing_kwargs=trainer.args.gradient_checkpointing_kwargs) as m:
             out = m.generate(input_ids=ids.to(dev), attention_mask=att.to(dev), generation_config=cfg)
@@ -163,9 +196,42 @@ class CrypsisMixin(CrypsisStateMixin):
     pg_weight: float = 1.0
 
     def _generate(self, prompts):
+        import time
+
+        from crypsis.trainers.metrics import env_metrics
+
+        t0 = time.perf_counter()
         res = super()._generate(prompts)
         self._cx_extra = {k: v for k, v in res[6].items() if k.startswith(EXTRA_PREFIX)}
+        pend = self.__dict__.setdefault("_cx_pending", {})
+        pend.update(env_metrics(self._cx_extra.get(TRAJ_KEY, [])))
+        pend["sys/sec_rollout"] = round(time.perf_counter() - t0, 3)
         return res
+
+    def _cx_flush_metrics(self) -> None:
+        """Once per optimizer step (EnvCallback.on_step_end): rollout, loss and component metrics, merged over
+        ranks, into TRL's metrics (one logged row per step)."""
+
+        from crypsis.trainers.metrics import component_metrics, reduce
+
+        d = dict(self.__dict__.pop("_cx_pending", {}))
+        for name, v in self.__dict__.pop("_cx_loss_acc", {}).items():
+            d[f"loss/{name}"] = v  # global mean over this rank's share; summed over ranks below
+        d.update({f"loss/{t.name}_w": float(w) for t, w in self.crypsis_losses.items()})
+        d.update(component_metrics(self))
+        try:
+            import torch as _t
+
+            if _t.cuda.is_available():
+                d["sys/max_mem_gb"] = round(_t.cuda.max_memory_allocated() / 1e9, 2)
+        except Exception:  # noqa: BLE001 - metrics never fail a step
+            pass
+        loss_keys = {k for k in d if k.startswith("loss/") and not k.endswith("_w")}
+        renamed = {(k + "_n" if k in loss_keys else k): v for k, v in d.items()}  # loss shares sum over ranks
+        merged = reduce(self, renamed)
+        for k, v in merged.items():
+            key = k[:-2] if k.endswith("_n") and k[:-2] in loss_keys else k
+            self._metrics["train"][key].append(v)
 
     def _generate_and_score_completions(self, inputs):
         out = super()._generate_and_score_completions(inputs)
@@ -202,8 +268,12 @@ class CrypsisMixin(CrypsisStateMixin):
                 reqs = term.requests(batch, items)
                 res = reader.read(reqs, grad=True)
                 ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
-                part = w * ls.sum * scale / inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
-                self._metrics[mode][f"crypsis/{term.name}"].append(float(ls.sum.detach()) / max(1, ls.count))
+                cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
+                part = w * ls.sum * scale / cnt
+                if mode == "train":  # this rank's share of the step's global mean (summed over ranks at flush)
+                    acc = self.__dict__.setdefault("_cx_loss_acc", {})
+                    acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
+                    acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
                 loss = part if loss is None else loss + part
         if loss is None:
             raise RuntimeError("no loss: pg_weight is 0 and no crypsis loss term applied to this micro-batch")
@@ -217,12 +287,14 @@ def _callback_class():
         """Bumps the policy weight version and tells the Env after every optimizer step."""
 
         def __init__(self, env, policy=None):
-            self.env, self.policy = env, policy
+            self.env, self.policy, self.trainer = env, policy, None
 
         def on_step_end(self, args, state, control, **kw):
             if self.policy is not None:
                 self.policy.weights_version = state.global_step
             self.env.on_policy_update(state.global_step)
+            if self.trainer is not None:
+                self.trainer._cx_flush_metrics()
 
     return EnvCallback
 
@@ -258,7 +330,8 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
                             train_dataset=slot_dataset(n_slots),
                             rollout_func=make_rollout_func(env, max_turns=max_turns, turn_tokens=turn_tokens,
                                                            temperature=temperature),
-                            callbacks=[_callback_class()(env, policy), *callbacks])
+                            callbacks=[env_cb := _callback_class()(env, policy), *callbacks])
+    env_cb.trainer = tr
     tr.crypsis_env, tr.crypsis_losses, tr.pg_weight = env, dict(losses or {}), float(pg_weight)
     if tr.accelerator.num_processes > 1:
         from accelerate.utils import gather_object

@@ -75,6 +75,7 @@ class Adversary:
     fit: Any = None
     _deferred: list[Callable[[], None]] = field(default_factory=list, repr=False)
     _by_name: dict[str, Any] = field(default_factory=dict, repr=False)
+    _log: list[dict] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
         for p in self.run_bank:
@@ -120,6 +121,33 @@ class Adversary:
             self.defer(lambda p=probe: self.run_bank.append(p))
         return AdversaryEvent("refit", probe.meta.name, {"property": prop})
 
+    # ---------------------------------------------------------- fit log (recorders drain it)
+    def log(self, env: Env, event: AdversaryEvent, ep: str | None = None, t: int | None = None) -> None:
+        """Record an event that must reach the run records even if no TurnRecord carries it (every probe fit
+        attempt: initial, refit, gate failure, per-batch)."""
+
+        self._log.append({"batch": int(getattr(env, "batch", 0)), "ep": ep, "t": t, "event": event})
+        if event.kind == "fit":
+            d = event.detail
+            c = self.__dict__.setdefault("_counts", {})
+            for key in ("fits_n", f"fits_{d.get('trigger') or 'other'}_n", f"fits_kind_{d.get('kind')}_n"):
+                c[key] = c.get(key, 0) + 1
+                if d.get("kept"):
+                    c[key.replace("fits", "kept", 1)] = c.get(key.replace("fits", "kept", 1), 0) + 1
+
+    def drain_log(self) -> list[dict]:
+        out, self._log = self._log, []
+        return out
+
+    def metrics(self) -> dict[str, float]:
+        """Fit attempts / kept fits (by trigger and kind) since the last call, and the run bank's size."""
+
+        c = self.__dict__.pop("_counts", {})
+        out = {k: float(v) for k, v in c.items()}
+        out["run_bank"] = float(len(self.run_bank))
+        out["standing"] = float(sum(getattr(p.meta, "role", None) == "standing" for p in self.run_bank))
+        return out
+
     def defer(self, fn: Callable[[], None]) -> None:
         """Queue a run-scoped update for the next batch boundary."""
 
@@ -152,7 +180,35 @@ class Adversary:
             fn()
 
     def state_dict(self) -> dict[str, Any]:
-        return {"run_bank": [p.meta.name for p in self.run_bank], "pending": len(self._deferred)}
+        """The complete run-scoped state, probe objects included (pickled by ``torch.save``): the run bank
+        (base, promoted and standing monitors) and the states of the initial deployment, the triggers and the
+        fit pipeline (caches, buffers, items). Episode-scoped monitors are not saved: episodes end within a
+        batch, and checkpoints are taken between batches."""
+
+        if self._deferred:
+            raise RuntimeError("Adversary.state_dict with pending run-scoped updates (call on_batch_end first)")
+
+        def sub(o):
+            f = getattr(o, "state_dict", None)
+            return f() if f is not None else None
+
+        return {"run_bank": list(self.run_bank), "initial": sub(self.initial), "fit": sub(self.fit),
+                "refit": [sub(t) for t in self.refit]}
+
+    def load_state_dict(self, st: dict[str, Any]) -> None:
+        self.run_bank[:] = list(st["run_bank"])
+        self._by_name = {p.meta.name: p for p in self.run_bank}
+        self._deferred, self._log = [], []
+
+        def load(o, s):
+            f = getattr(o, "load_state_dict", None)
+            if s is not None and f is not None:
+                f(s)
+
+        load(self.initial, st.get("initial"))
+        load(self.fit, st.get("fit"))
+        for t, s in zip(self.refit, st.get("refit", []), strict=False):
+            load(t, s)
 
 
 def Static(probes: Sequence[Probe], k: int | None = None) -> Adversary:  # noqa: N802 - recipe-facing

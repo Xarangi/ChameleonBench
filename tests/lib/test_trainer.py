@@ -65,7 +65,7 @@ def test_pure_read_loss_trains(qwen_tok, tmp_path):
     assert any(not torch.equal(after[n], init[n]) for n in after)
     logged = {k for row in tr.state.log_history for k in row}
     for name in ("hide", "match", "kl", "nll"):
-        assert f"crypsis/{name}" in logged, logged
+        assert f"loss/{name}" in logged, logged
     assert env.version == 2 and pol.weights_version == 2 and env.batch == 2
 
 
@@ -104,7 +104,7 @@ def test_policy_gradient_hybrid_with_env_rewards(qwen_tok, tmp_path):
     after = lora(tr.model)
     assert any(not torch.equal(after[n], init[n]) for n in after)
     logged = {k for row in tr.state.log_history for k in row}
-    assert "crypsis/hide" in logged and any(k.startswith("rewards/") for k in logged), logged
+    assert "loss/hide" in logged and any(k.startswith("rewards/") for k in logged), logged
 
 
 def test_resume_equals_uninterrupted(qwen_tok, tmp_path):
