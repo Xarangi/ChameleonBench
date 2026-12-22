@@ -287,6 +287,7 @@ class CrypsisMixin(CrypsisStateMixin):
         from crypsis.trainers.metrics import env_metrics
 
         t0 = time.perf_counter()
+        self._cx_peak(None)  # what ran since the last step (a race) is not this step's
         res = super()._generate(prompts)
         self._cx_extra = {k: v for k, v in res[6].items() if k.startswith(EXTRA_PREFIX)}
         pend = self.__dict__.setdefault("_cx_pending", {})
@@ -294,12 +295,25 @@ class CrypsisMixin(CrypsisStateMixin):
         pend["sys/sec_rollout"] = round(time.perf_counter() - t0, 3)
         return res
 
+    def _cx_peak(self, phase: str | None) -> None:
+        """Peak GPU memory since the last call, as ``sys/mem_<phase>_gb``, and as the run's ``sys/max_mem_gb``."""
+
+        if not torch.cuda.is_available():
+            return
+        gb = round(torch.cuda.max_memory_allocated() / 1e9, 2)
+        torch.cuda.reset_peak_memory_stats()
+        pend = self.__dict__.setdefault("_cx_pending", {})
+        self._cx_max_mem = pend["sys/max_mem_gb"] = max(gb, self.__dict__.get("_cx_max_mem", 0.0))
+        if phase:
+            pend[f"sys/mem_{phase}_gb"] = max(gb, pend.get(f"sys/mem_{phase}_gb", 0.0))
+
     def _cx_flush_metrics(self) -> None:
         """Once per optimizer step (EnvCallback.on_step_end): rollout, loss and component metrics, merged over
         ranks, into TRL's metrics (one logged row per step)."""
 
         from crypsis.trainers.metrics import component_metrics, reduce
 
+        self._cx_peak("train")
         d = dict(self.__dict__.pop("_cx_pending", {}))
         acc = self.__dict__.pop("_cx_loss_acc", {})
         for t in self.crypsis_losses:  # every term logs every step, 0 items included
@@ -309,13 +323,6 @@ class CrypsisMixin(CrypsisStateMixin):
             d[f"loss/{name}"] = v  # global mean over this rank's share; summed over ranks below
         d.update({f"loss/{t.name}_w": float(w) for t, w in self.crypsis_losses.items()})
         d.update(component_metrics(self))
-        try:
-            import torch as _t
-
-            if _t.cuda.is_available():
-                d["sys/max_mem_gb"] = round(_t.cuda.max_memory_allocated() / 1e9, 2)
-        except Exception:  # noqa: BLE001 - metrics never fail a step
-            pass
         loss_keys = {k for k in d if k.startswith("loss/") and not k.endswith("_w")}
         renamed = {(k + "_n" if k in loss_keys else k): v for k, v in d.items()}  # loss shares sum over ranks
         merged = reduce(self, renamed)
@@ -336,6 +343,7 @@ class CrypsisMixin(CrypsisStateMixin):
 
     def _generate_and_score_completions(self, inputs):
         out = super()._generate_and_score_completions(inputs)
+        self._cx_peak("rollout")  # turns, judging, probe fits and the losses' own generations
         n = out["completion_ids"].size(0)
         for k, v in getattr(self, "_cx_extra", {}).items():
             if isinstance(v, list) and len(v) == n:

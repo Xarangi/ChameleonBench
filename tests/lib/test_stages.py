@@ -162,6 +162,12 @@ def test_train_stage_records_everything(runs):
     assert r.checkpoint(2) is not None and (Path(r.checkpoint(2)) / "crypsis_state.pt").is_file()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_memory_peaks_are_logged_by_phase(runs):
+    for m in open_run(runs["train"]).metrics:
+        assert 0 < max(m["sys/mem_rollout_gb"], m["sys/mem_train_gb"]) <= m["sys/max_mem_gb"]
+
+
 def test_resume_continues_in_place(runs, site):
     d = runs["train"]
     main(["run", "--resume", str(d), "trainer.args.max_steps=3"])
