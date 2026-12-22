@@ -3,7 +3,8 @@
 ``Reader(policy).read(requests, grad)`` answers `ReadRequest`s (Hidden / Logprobs / Logits over a token span of
 a token stream, under the current or the reference (adapter-off) view) with `ReadResult`s, in request order.
 
-- Requests with equal (ids, view) share one forward. Rows are right-padded with an attention mask, so the
+- Requests with equal (ids, view) share one forward, and a request whose ids begin another's is answered from that
+  longer row (the models are causal): the turns of an episode cost one pass over the episode. Rows are right-padded with an attention mask, so the
   states of real tokens do not depend on the batch (up to kernel numerics).
 - Layer L is the output of decoder block L (= HF ``output_hidden_states[L + 1]`` for L < n_layers - 1; for the
   last block HF reports the post-norm state instead, the Reader the block output), read by a forward hook.
@@ -110,6 +111,30 @@ def _pool(h: torch.Tensor, pool: str) -> torch.Tensor:
     if pool == "tokens":
         return h
     raise ValueError(f"unknown pool {pool!r}")
+
+
+class LazyLogits:
+    """The log-probs of a span, computed where they are used: ``map(fn, *xs)`` calls ``fn(log-probs [m, V], *x[m])``
+    on chunks of positions and concatenates the results. With grad each chunk is recomputed in backward."""
+
+    def __init__(self, head, h: torch.Tensor, softcap: float | None, chunk: int) -> None:
+        self.head, self.h, self.softcap, self.chunk = head, h, softcap, chunk if chunk > 0 else max(len(h), 1)
+
+    def map(self, fn: Callable[..., torch.Tensor], *xs: torch.Tensor) -> torch.Tensor:
+        from torch.utils.checkpoint import checkpoint
+
+        def part(h, *x):
+            lg = self.head(h).float()
+            if self.softcap:
+                lg = torch.tanh(lg / self.softcap) * self.softcap
+            return fn(torch.log_softmax(lg, -1), *x)
+
+        grad = torch.is_grad_enabled() and self.h.requires_grad
+        out = []
+        for a in range(0, len(self.h), self.chunk):
+            c = [x[a: a + self.chunk] for x in (self.h, *xs)]
+            out.append(checkpoint(part, *c, use_reentrant=False) if grad else part(*c))
+        return torch.cat(out)
 
 
 def common_prefix(a: tuple, b: tuple, limit: int) -> int:
@@ -225,7 +250,7 @@ class Reader:
             groups.setdefault((tuple(r.ids), r.view), []).append(i)
         out: list[ReadResult | None] = [None] * len(requests)
         for view in ("current", "reference"):
-            keys = [k for k in groups if k[1] == view]
+            keys = self._fold(groups, view)
             # training mode: gradient checkpointing drops the cache, so nothing is shared there
             if self.share_prefix and not grad and not self.policy.model.training:
                 for n, family in self._families(keys, groups, requests):
@@ -237,6 +262,19 @@ class Reader:
                     keys = [k for k in keys if k not in done]
             self._batches(view, keys, groups, requests, out, grad, version)
         return out  # type: ignore[return-value]
+
+    @staticmethod
+    def _fold(groups, view) -> list:
+        """The rows to run for ``view``. A row whose ids begin another row's hands its requests to that one."""
+
+        keys = sorted(k for k in groups if k[1] == view)
+        out: list = []
+        for k in reversed(keys):  # in sorted order everything that extends k follows it directly
+            if out and len(out[-1][0]) > len(k[0]) and out[-1][0][: len(k[0])] == k[0]:
+                groups[out[-1]] = groups[out[-1]] + groups.pop(k)
+            else:
+                out.append(k)
+        return out
 
     def _batches(self, view, keys, groups, requests, out, grad, version, skip: int = 0, cache=None) -> None:
         keys = sorted(keys, key=lambda k: -len(k[0]))
@@ -327,6 +365,8 @@ class Reader:
                     res.hidden = {L: _pool(store[L][r, s:e].float(), q.what.pool) for L in q.what.layers}
                 elif isinstance(q.what, Logprobs):
                     lp_reqs.append((r, s, e, res))
+                elif q.what.lazy:
+                    res.logits = LazyLogits(head, box["h"][r, s - 1: e - 1], pol.logit_softcap, self.lm_chunk)
                 else:
                     lg = head(box["h"][r, s - 1: e - 1]).float()
                     if pol.logit_softcap:

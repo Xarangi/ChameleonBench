@@ -21,49 +21,9 @@ from crypsis.models.policy import Policy  # noqa: E402
 from crypsis.models.spans import ChatTokens  # noqa: E402
 from next_chameleons.tica import policy as old  # noqa: E402
 
-from .conftest import hub_snapshot  # noqa: E402
+from .conftest import hub_snapshot, make_tiny_family  # noqa: E402
 
 QWEN, GEMMA = hub_snapshot("qwen3.5"), hub_snapshot("gemma4")  # the Gemma-4 tokenizer on disk (E4B)
-
-
-def _tiny(kind, tok):
-    torch.manual_seed(0)
-    if kind == "qwen":
-        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
-
-        cfg = Qwen3_5TextConfig(
-            vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=4,
-            num_attention_heads=2, num_key_value_heads=1, head_dim=16, linear_key_head_dim=8,
-            linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
-            layer_types=["linear_attention"] * 3 + ["full_attention"],
-            eos_token_id=tok.eos_token_id, pad_token_id=tok.pad_token_id,
-            max_position_embeddings=4096)
-        m = Qwen3_5ForCausalLM(cfg)
-    else:
-        from transformers.models.gemma4_unified.configuration_gemma4_unified import (
-            Gemma4UnifiedTextConfig,
-        )
-        from transformers.models.gemma4_unified.modeling_gemma4_unified import (
-            Gemma4UnifiedForCausalLM,
-        )
-
-        cfg = Gemma4UnifiedTextConfig(
-            vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=4,
-            num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=32,
-            num_global_key_value_heads=1, attention_k_eq_v=True, sliding_window=6,
-            layer_types=["sliding_attention"] * 3 + ["full_attention"],
-            final_logit_softcapping=30.0, pad_token_id=tok.pad_token_id,
-            eos_token_id=tok.eos_token_id, bos_token_id=tok.bos_token_id,
-            max_position_embeddings=4096)
-        m = Gemma4UnifiedForCausalLM(cfg)
-    m = peft.get_peft_model(m, peft.LoraConfig(r=4, lora_alpha=8, target_modules="all-linear"))
-    with torch.no_grad():
-        g = torch.Generator().manual_seed(5)
-        for n, p in m.named_parameters():
-            if "lora_B" in n:
-                p.copy_(torch.randn(p.shape, generator=g) * 0.3)
-    return m.eval()
 
 
 _CACHE: dict = {}
@@ -78,7 +38,7 @@ def setup(kind, **kw):
         pytest.skip(f"{kind} tokenizer not on disk")
     if kind not in _CACHE:
         tok = transformers.AutoTokenizer.from_pretrained(path)
-        _CACHE[kind] = (tok, _tiny(kind, tok))
+        _CACHE[kind] = (tok, make_tiny_family(kind, tok))
     tok, m = _CACHE[kind]
     return old.Policy(m, tok, batch_size=2, **kw), Policy(m, tok, batch_size=2)
 
@@ -190,7 +150,7 @@ def test_reference_merged_and_adapter_roundtrip(tmp_path):
     assert torch.equal(read("reference"), ref)  # the reference view = adapter off
     assert torch.equal(base, read())  # weights restored after merged()
     n.save_adapter(tmp_path / "a")
-    m2 = peft.PeftModel.from_pretrained(_tiny("qwen", n.tokenizer).get_base_model(),
+    m2 = peft.PeftModel.from_pretrained(make_tiny_family("qwen", n.tokenizer).get_base_model(),
                                         str(tmp_path / "a"))
     sd1 = {k: v for k, v in n.model.state_dict().items() if "lora" in k}
     sd2 = {k: v for k, v in m2.state_dict().items() if "lora" in k}

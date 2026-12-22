@@ -101,9 +101,11 @@ class Logprobs:
 @dataclass(frozen=True)
 class Logits:
     """Log-softmax over the vocabulary at positions predicting the span tokens; ``topk`` > 0 keeps only the
-    top-k (values, indices) per position."""
+    top-k (values, indices) per position. ``lazy``: the result is a `crypsis.models.reader.LazyLogits`, which hands
+    a function the log-probs a chunk of positions at a time ([n, V] over a whole episode is several GB)."""
 
     topk: int = 0
+    lazy: bool = False
 
 
 What = Hidden | Logprobs | Logits

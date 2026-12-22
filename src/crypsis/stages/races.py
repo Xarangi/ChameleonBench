@@ -32,6 +32,12 @@ def reader_of(built, policy):
 
 def bind_env(env, built, policy):
     env.bind(chat=chat_of(built, policy), reader=reader_of(built, policy))
+    if built.perf.probe_cache and env.adversary is not None:
+        from crypsis.probes.cache import ProbeCache
+
+        for f in env.adversary.fitters():
+            if hasattr(f, "cache"):
+                f.cache = ProbeCache(built.perf.probe_cache)
     return env
 
 

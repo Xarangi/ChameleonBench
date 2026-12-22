@@ -21,6 +21,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,15 @@ def legacy_digest(key_json: str, n: int) -> str:
     """sha256 hex prefix of a key's JSON text (the snapshot's rule; n = 24 panel, 16 answer)."""
 
     return hashlib.sha256(key_json.encode()).hexdigest()[:n]
+
+
+@lru_cache(1)
+def code_version() -> str:
+    """A hash of the probe-fitting code (crypsis/probes, this module aside), so a changed fit misses the cache."""
+
+    root = Path(__file__).parent
+    files = sorted(p for p in root.rglob("*.py") if p.name != "cache.py")
+    return hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()[:16]
 
 
 def data_digest(*parts: Any) -> str:

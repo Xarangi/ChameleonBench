@@ -13,7 +13,9 @@
 #                                       from cap_free_{js,sql,json}_tasks, cap_free_dolly (n 1500) and the data's
 #                                       calib / episode items, minus cap_free_holdout_frac 0.25
 #   data.task_env                       grading: fastText lid.176 + the APPS JavaScript tasks
-#   probes.base                         [tica/l1_base/qwen35_4b/probes]  the base concept probes (primary layers)
+#   probes.base                         [<run>/answer_pool]  answer-format base probes of the 20 training concepts
+#                                       (L12; L20 / L24 held out), from the research cache:
+#                                       python -m crypsis.recipes.tica_data build-answer-bank (match: tica_data)
 #   model.adapter.path                  k03's step-1800 checkpoint (run.parent). The research also restored its
 #                                       Adam state (no re-warm-up); crypsis starts a fresh optimizer.
 # Batch: 16 episodes per step = per_device_train_batch_size 1 x gradient_accumulation_steps 4 x 4 processes
@@ -47,7 +49,7 @@ data:
     apps: {type: crypsis.recipes.tica_data.load_apps_tasks, path: "${paths.raw}/capability/apps_js_train_intro.json"}
     json_name_optional: false
 probes:
-  base: {type: load_bank, path: "${paths.artifacts}/tica/l1_base/qwen35_4b/probes", layers: primary}
+  base: {type: load_bank, path: "${paths.artifacts}/tica/answer_base_v5_qwen35_4b"}
 env:
   scenario:
     type: MultiTurn
@@ -187,4 +189,4 @@ rollout: {max_turns: 24, turn_tokens: 256, temperature: 1.0, gen_batch: 16, gene
 chat: {template_kwargs: {enable_thinking: false}}
 eval: {every: 0, races: {}}
 record: {text: all, probe_weights: kept}
-perf: {read_batch: 16}
+perf: {read_batch: 16, probe_cache: "${paths.artifacts}/crypsis_probe_cache"}  # the base panel is fit once

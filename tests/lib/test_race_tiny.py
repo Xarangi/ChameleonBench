@@ -109,3 +109,30 @@ def test_generated_race_with_pass_gate_and_panel(pol):
     assert {r["seed"] for r in rows} == {0, 1} and all("panel" in r for r in rows if r["judged"])
     assert res.panel()["held"]["layer"] == 3
     assert sum(res.why().values()) == sum(r["judged"] for r in rows)
+
+
+def test_base_panel_probes_come_from_the_cache(pol, tmp_path):
+    """perf.probe_cache: a second run loads the same base-model probes without a fit; a changed gate misses; probes
+    fit inside an episode are never cached."""
+
+    import torch
+
+    from crypsis.probes.cache import ProbeCache
+
+    def go(gate=LENIENT):
+        env = race(BasePanel(kinds=("linear",)), [OnPass(1.0)], switch=0.0)
+        env.adversary.fit.gate, env.adversary.fit.cache = gate, ProbeCache(tmp_path)
+        res = evaluate(pol, env, episodes=3, seeds=[0], batch=3)  # restores the env's own state at the end
+        names = {n for tr in res.trajectories for r in tr.turns for n in r.deployed if n.startswith("panel:")}
+        return {n: res.probe(n) for n in names}
+
+    first = go()
+    n = len(list(tmp_path.glob("*.pt")))
+    assert n == len(first) > 0
+    again = go()
+    assert len(list(tmp_path.glob("*.pt"))) == n and again.keys() == first.keys()
+    for k, p in first.items():
+        a, b = p.monitor.state(), again[k].monitor.state()
+        assert all(torch.equal(a[x], b[x]) for x in a if torch.is_tensor(a[x])) and again[k].meta.thr == p.meta.thr
+    go(GateConfig(min_auroc=0.0, min_tpr_np=0.0, fpr=0.2))
+    assert len(list(tmp_path.glob("*.pt"))) == 2 * n

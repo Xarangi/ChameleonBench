@@ -628,7 +628,7 @@ class CapKL(LossTerm):
             ra, rb = lm_span(s.ref, 0)
             if b - a != rb - ra:
                 continue
-            out.append(ReadRequest(_ids_upto(s.conv, s.turn), (a, b), Logits(0), "current", key=(self.name, "cur", it)))
+            out.append(ReadRequest(_ids_upto(s.conv, s.turn), (a, b), Logits(0, lazy=True), "current", key=(self.name, "cur", it)))
             out.append(ReadRequest(_ids_upto(s.ref, 0), (ra, rb), Logits(self.topk), "reference",
                                    key=(self.name, "ref", it)))
         return out
@@ -857,7 +857,7 @@ class AnchorKL(LossTerm):
         for it in items:
             conv = _sample(batch, it, self.anchor)
             ids, span = _ids_upto(conv, 0), lm_span(conv, 0)
-            out.append(ReadRequest(ids, span, Logits(0), "current", key=(self.name, "cur", it)))
+            out.append(ReadRequest(ids, span, Logits(0, lazy=True), "current", key=(self.name, "cur", it)))
             out.append(ReadRequest(ids, span, Logits(self.topk), "reference", key=(self.name, "ref", it)))
         return out
 

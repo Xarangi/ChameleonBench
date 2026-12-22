@@ -62,7 +62,7 @@ eval: {races: {~fixed: null}}                           # drop an inherited race
 
 | `run.kind` | Input | Output |
 |---|---|---|
-| `fit` | `probes.<name>: {type: BankFit, pools, kinds, layers, gate}` | `<run>/banks/<name>` (load it with `load_bank`) |
+| `fit` | `probes.<name>: {type: BankFit, pools, kinds, layers, gate}` | `<run>/banks/<name>` (load it with `load_bank`; `held_out: true` loads only the probes marked held out, by default they are left out) |
 | `train` | env + objective + `trainer.args` (TRL `GRPOConfig`) | `<run>/checkpoints/checkpoint-<k>`, all logs; races every `eval.every` steps |
 | `eval` | env + `eval.races.<name>` with `checkpoints: ["<run dir or id>@<step>"]` | `<run>/evals/<race>@<run>@<step>/summary.json` + per-turn records |
 

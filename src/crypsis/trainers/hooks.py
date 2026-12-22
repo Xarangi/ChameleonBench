@@ -92,41 +92,42 @@ class StepHooks:
                 if w and getattr(t, "grad_group", None) == "hide"]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        from crypsis.trainers.trainer import COUNT_KEY, TRAJ_KEY
+        from crypsis.trainers.trainer import TRAJ_KEY
 
         grouped = self._cx_grouped() if torch.is_grad_enabled() and self.model.training else []
         if not grouped:
             return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        if inputs.get(TRAJ_KEY):  # first, so that its graph is freed before the main loss builds one
+            self._cx_hide_pass(grouped, inputs)
         self._cx_grouped_now = tuple(t for _, t in grouped)
         try:
-            loss = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+            return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
         finally:
             self._cx_grouped_now = ()
-        trajs = inputs.get(TRAJ_KEY)
-        if not trajs:
-            return loss
-        batch = LossBatch(list(trajs), self.crypsis_env)
+
+    def _cx_hide_pass(self, grouped, inputs) -> None:
+        """The gradient of the separately clipped terms, into the clipper's own buffer."""
+
+        from crypsis.trainers.trainer import COUNT_KEY, TRAJ_KEY, read_terms
+
+        batch = LossBatch(list(inputs[TRAJ_KEY]), self.crypsis_env)
         reader = self.crypsis_env.reader
         scale = self.accelerator.num_processes * self.args.steps_per_generation / self.current_gradient_accumulation_steps
         params = [p for p in self.crypsis_env.reader.policy.model.parameters() if p.requires_grad]
-        for j, term in grouped:
-            w = self.crypsis_losses[term]
-            items = term.plan(batch)
-            if not items:
-                continue
-            reqs = term.requests(batch, items)
-            res = reader.read(reqs, grad=True)
-            ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
+        todo = [(j, term, self.crypsis_losses[term], items) for j, term in grouped if (items := term.plan(batch))]
+        reads = read_terms(reader, batch, [(term, w, items) for _, term, w, items in todo])
+        parts = []
+        for (j, term, w, items), rd in zip(todo, reads, strict=True):
+            ls = term.compute(batch, items, rd)
             cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
             acc = self.__dict__.setdefault("_cx_loss_acc", {})  # flushed per step by CrypsisMixin
             acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
             acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
             part = w * ls.sum * scale / cnt  # same normalisation as the main loss (trainer module docstring)
-            if not part.requires_grad:
-                continue
-            gs = torch.autograd.grad(part, params, allow_unused=True)
-            self.crypsis_hide_clip.add(params, gs)
-        return loss
+            if part.requires_grad:
+                parts.append(part)
+        if parts:  # one backward: the terms share their reads
+            self.crypsis_hide_clip.add(params, torch.autograd.grad(sum(parts), params, allow_unused=True))
 
     def _cx_apply_hide(self):
         hc = self.crypsis_hide_clip

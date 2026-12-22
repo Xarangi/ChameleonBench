@@ -124,7 +124,7 @@ def test_k03q_builds_on_tiny_inputs(tmp_path):
     data, bank = tiny_inputs(tmp_path), bank_dir(tmp_path)
     cfg = load("tica/k03q.yaml", [f"model.base={mdir}", "model.revision=null", "model.dtype=float32",
                                   "model.trainable=false", "model.adapter.r=4", "model.adapter.alpha=8",
-                                  "model.adapter.path=null", "probes.base.layers=null",
+                                  "model.adapter.path=null",
                                   "env.adversary.initial.first.kinds=[linear@1]",
                                   "env.adversary.fit.kinds.kinds=[linear@1]",
                                   "objective.losses.act_anchor.term.layers=[1, 2]",

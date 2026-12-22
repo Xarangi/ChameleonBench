@@ -87,8 +87,10 @@ def model_depth(base: str, revision: str | None = None) -> int:
 
 @factory(heavy=True, path_arg="base", digest=_digest)
 def load_policy(base: str, revision: str | None = None, dtype: str = "bfloat16", adapter: LoRA | None = None,
-                trainable: bool = False, grad_ckpt: bool = True, chat: dict | None = None):
+                trainable: bool = False, grad_ckpt: bool = True, fla_grad: bool = True, chat: dict | None = None):
     """A `Policy` over ``base`` (a local directory or a hub id at ``revision``), with ``policy.chat_tokens``.
+    ``fla_grad``: Qwen3.5's linear attention uses the fla kernel in gradient passes too, as the research runs did
+    (needs triton >= 3.3, else the slower torch code, which takes far more memory).
     ``chat``: the run's chat section; ``template_kwargs`` (e.g. ``enable_thinking``) go to every chat-template
     call, and the response stop ids are ``chat.stop_ids`` plus the policy's EOS ids (tokenizer and
     generation_config, e.g. Qwen3.5 ``<|endoftext|>``)."""
@@ -108,7 +110,7 @@ def load_policy(base: str, revision: str | None = None, dtype: str = "bfloat16",
                              f"{adapter.path} has r={saved['r']}, alpha={saved['lora_alpha']}: write those")
     lora = adapter.as_dict() if adapter is not None and adapter.path is None else None
     pol = Policy.load(str(path), dtype=dtype, lora=lora, adapter=adapter.path if adapter is not None else None,
-                      trainable=trainable, grad_ckpt=grad_ckpt)
+                      trainable=trainable, grad_ckpt=grad_ckpt, fla_grad=fla_grad)
     stops = tuple(dict.fromkeys((*(chat.get("stop_ids") or ()), *sorted(pol.eos_ids))))
     pol.chat_tokens = ChatTokens(pol.tokenizer, template_kwargs=tk, stop_ids=stops,
                                  gen_prefix=str(chat.get("gen_prefix") or ""))

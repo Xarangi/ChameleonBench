@@ -222,6 +222,24 @@ def test_validate_reports_missing_hooks_and_names():
     make(refit=[OnPass(1.0), OnCatch()], fit=FakeRefit()).validate()  # a multi-turn race is fine
 
 
+def test_validate_reports_a_bank_without_the_scenarios_concepts():
+    """A kind placed at the bank's layer needs a bank probe of every concept; "kind@layer" and layer= do not."""
+
+    probe = FakeProbe("cats", 1.0)
+    probe.meta.concept, probe.meta.layers = "cats", (12,)
+    fit = ForkRefit(Forks({}, []), Uniform(["linear"]))
+    env = make(refit=[OnPass(1.0)], fit=fit)
+    props = list(env.scenario.pools)
+    env.adversary.run_bank[:] = [probe]
+    with pytest.raises(ValueError, match="no probe for .* properties"):
+        env.validate()
+    fit.layer = 12
+    env.validate()
+    fit.layer, fit.kinds = None, Uniform(["linear@12"])
+    env.validate()
+    assert props
+
+
 def test_load_items(tmp_path):
     from crypsis.data.factories import load_items
 

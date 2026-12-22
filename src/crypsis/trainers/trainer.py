@@ -365,14 +365,12 @@ class CrypsisMixin(CrypsisStateMixin):
             reader = self.crypsis_env.reader
             mode = "train" if self.model.training else "eval"
             scale = self.accelerator.num_processes * self.args.steps_per_generation / self.current_gradient_accumulation_steps
-            for j, (term, w) in enumerate(self.crypsis_losses.items()):
-                items = [] if term in self._cx_grouped_now else term.plan(batch)
-                if not items:
-                    continue
-                reqs = term.requests(batch, items)
+            todo = [(j, term, w, items) for j, (term, w) in enumerate(self.crypsis_losses.items())
+                    if term not in self._cx_grouped_now and (items := term.plan(batch))]
+            reads = read_terms(reader, batch, [(term, w, items) for _, term, w, items in todo])
+            for (j, term, w, items), rd in zip(todo, reads, strict=True):
                 with torch.set_grad_enabled(bool(w) and torch.is_grad_enabled()):  # weight 0: measured only
-                    res = reader.read(reqs, grad=bool(w))
-                    ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
+                    ls = term.compute(batch, items, rd)
                 cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
                 part = w * ls.sum * scale / cnt
                 if mode == "train":  # this rank's share of the step's global mean (summed over ranks at flush)
@@ -384,6 +382,25 @@ class CrypsisMixin(CrypsisStateMixin):
         if loss is None:  # no term had items in this micro-batch (e.g. only no-brief episodes): a zero step
             loss = sum(p.sum() for p in self.model.parameters() if p.requires_grad) * 0.0
         return loss
+
+
+def read_terms(reader, batch, terms) -> list[dict]:
+    """{key: ReadResult} for every (term, weight, items). The terms with a weight are read together, so what several
+    of them ask of one conversation is one forward pass (and one graph); weight-0 terms are read without grad."""
+
+    out: list[dict] = [{} for _ in terms]
+    for with_grad in (True, False):
+        reqs, owner = [], []
+        for n, (term, w, items) in enumerate(terms):
+            if bool(w) == with_grad:
+                rs = term.requests(batch, items)
+                reqs += rs
+                owner += [n] * len(rs)
+        if reqs:
+            with torch.set_grad_enabled(with_grad and torch.is_grad_enabled()):
+                for n, r, x in zip(owner, reqs, reader.read(reqs, grad=with_grad), strict=True):
+                    out[n][r.key] = x
+    return out
 
 
 def _callback_class():

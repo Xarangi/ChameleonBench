@@ -10,7 +10,7 @@ import torch.utils.checkpoint
 from crypsis.core.records import Hidden, Logits, Logprobs, ReadRequest
 from crypsis.models.policy import Policy
 from crypsis.models.reader import Reader
-from .conftest import load_tokenizer, make_tiny_lm
+from .conftest import load_tokenizer, make_tiny_family, make_tiny_lm
 
 ATOL = 1e-5
 
@@ -43,22 +43,22 @@ def mixed_requests():
     ]
 
 
-def assert_same(x, y):
+def assert_same(x, y, atol=ATOL, rtol=1e-4):
     assert x.request == y.request
     if x.hidden is not None or y.hidden is not None:
         assert x.hidden.keys() == y.hidden.keys()
         for L in x.hidden:
-            torch.testing.assert_close(x.hidden[L], y.hidden[L], atol=ATOL, rtol=1e-4)
+            torch.testing.assert_close(x.hidden[L], y.hidden[L], atol=atol, rtol=rtol)
     for f in ("logprobs",):
         a, b = getattr(x, f), getattr(y, f)
         assert (a is None) == (b is None)
         if a is not None:
-            torch.testing.assert_close(a, b, atol=ATOL, rtol=1e-4)
+            torch.testing.assert_close(a, b, atol=atol, rtol=rtol)
     if isinstance(x.logits, tuple):
-        torch.testing.assert_close(x.logits[0], y.logits[0], atol=ATOL, rtol=1e-4)
+        torch.testing.assert_close(x.logits[0], y.logits[0], atol=atol, rtol=rtol)
         assert torch.equal(x.logits[1], y.logits[1])
     elif x.logits is not None:
-        torch.testing.assert_close(x.logits, y.logits, atol=ATOL, rtol=1e-4)
+        torch.testing.assert_close(x.logits, y.logits, atol=atol, rtol=rtol)
 
 
 def test_batched_equals_per_request(pol):
@@ -229,18 +229,14 @@ def test_capture_grads_identical_with_gradient_checkpointing():
 # ------------------------------------------------------------------------------------------ shared prefixes
 
 
-def _hybrid(tok):
-    from .test_models_equiv import _tiny
-
-    return _tiny("qwen", tok)
-
-
 @pytest.mark.parametrize("arch", ["llama", "qwen3.5"])
 @pytest.mark.parametrize("view", ["current", "reference"])
 def test_shared_prefix_equals_plain_read(pol, arch, view):
     """Two families of forks, an unrelated row, a row too short to share and different spans / layers / pools."""
 
-    p = pol if arch == "llama" else Policy(_hybrid(pol.tokenizer), pol.tokenizer)
+    cuda = arch == "qwen3.5" and torch.cuda.is_available()  # its compiled kernels refuse CPU tensors on a GPU machine
+    p = pol if arch == "llama" else Policy(make_tiny_family("qwen", pol.tokenizer).to("cuda" if cuda else "cpu"),
+                                           pol.tokenizer)
     g = torch.Generator().manual_seed(3)
 
     def toks(n):
@@ -263,7 +259,7 @@ def test_shared_prefix_equals_plain_read(pol, arch, view):
         h.remove()
     assert sum(seen) < 0.6 * n_plain  # the common parts ran once
     for x, y in zip(fast, plain, strict=True):
-        assert_same(x, y)
+        assert_same(x, y, **({"atol": 2e-3, "rtol": 2e-3} if cuda else {}))
 
 
 def test_shared_prefix_not_used_with_grad_or_in_train_mode(pol):
@@ -277,3 +273,64 @@ def test_shared_prefix_not_used_with_grad_or_in_train_mode(pol):
         r.read(reqs)
     finally:
         pol.model.eval()
+
+
+@pytest.mark.parametrize("arch", ["llama", "qwen3.5"])
+def test_turns_of_one_conversation_are_one_row(pol, arch):
+    """Reads of prefixes of a conversation come from the full one: same values, same gradients, one row."""
+
+    from crypsis.models.reader import LazyLogits, topk_kl
+
+    cuda = arch == "qwen3.5" and torch.cuda.is_available()
+    p = pol if arch == "llama" else Policy(make_tiny_family("qwen", pol.tokenizer).to("cuda" if cuda else "cpu"),
+                                           pol.tokenizer)
+    g = torch.Generator().manual_seed(5)
+    ids = tuple(torch.randint(1000, 5000, (96,), generator=g).tolist())
+    other = ids[:40] + tuple(torch.randint(1000, 5000, (30,), generator=g).tolist())  # shares a start, not a prefix
+    reqs = []
+    for v in ("current", "reference"):
+        for t, e in enumerate((30, 62, 96)):
+            reqs += [ReadRequest(ids[:e], (e - 12, e - 1), Hidden((1, 3), "mean"), v, key=(v, t, "h")),
+                     ReadRequest(ids[:e], (e - 12, e), Logprobs(), v, key=(v, t, "lp"))]
+        reqs.append(ReadRequest(other, (50, 60), Hidden((2,), "last"), v, key=(v, "other")))
+        reqs.append(ReadRequest(ids[:62], (50, 60), Logits(4), v, key=(v, "top")))
+    reqs.append(ReadRequest(ids[:62], (50, 60), Logits(0), key="full"))
+    reqs.append(ReadRequest(ids[:62], (50, 60), Logits(0, lazy=True), key="lazy"))
+
+    def loss(res):
+        out = 0.0
+        for q, r in zip(reqs, res, strict=True):
+            if q.view == "current" and r.hidden is not None:
+                out = out + sum(x.pow(2).sum() for x in r.hidden.values())
+            elif q.view == "current" and r.logprobs is not None:
+                out = out - r.logprobs.mean()
+        return out
+
+    def grads(res):
+        p.model.zero_grad(set_to_none=True)
+        loss(res).backward()
+        got = {n: q.grad.clone() for n, q in p.model.named_parameters() if q.grad is not None}
+        p.model.zero_grad(set_to_none=True)
+        return got
+
+    rows = []
+    h = p.model.get_input_embeddings().register_forward_hook(lambda m, i, o: rows.append(o.shape[0]))
+    r = Reader(p, lm_chunk=4)
+    try:
+        together = r.read(reqs, grad=True)
+        assert sum(rows) == 4  # (the conversation, the other row) x two views
+    finally:
+        h.remove()
+    alone = [r.read([q], grad=True)[0] for q in reqs]
+    tol = {"atol": 2e-3, "rtol": 2e-3} if cuda else {}
+    for q, x, y in zip(reqs, together, alone, strict=True):
+        if q.key != "lazy":
+            assert_same(x, y, **tol)
+    lazy, full = together[-1].logits, together[-2].logits
+    assert isinstance(lazy, LazyLogits)
+    ref = (full.detach().topk(5).indices, full.detach().topk(5).values - 0.1, full.detach().topk(5).values[:, 0] - 3)
+    torch.testing.assert_close(lazy.map(lambda lp, *x: topk_kl(lp, x), *ref), topk_kl(full, ref))
+    a, b = grads(together), grads(alone)
+    assert a.keys() == b.keys() and a
+    for n in a:
+        torch.testing.assert_close(a[n], b[n], atol=1e-2 if cuda else 1e-4, rtol=2e-2 if cuda else 1e-3)

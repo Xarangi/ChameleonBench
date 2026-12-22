@@ -46,11 +46,30 @@ def _needs(part, adv, where: str, out: list[str], scenario) -> None:
         return
     if isinstance(part, ForkRefit):
         kinds = part.kinds.support()
+        out.extend(_missing_layers(part, kinds, adv, where, scenario))
         if _has_standing(part.kinds) and not any(isinstance(t, StandingDetector) for t in adv.refit):
             out.append(f"{where}: the kind choice deploys standing detectors, but adversary.refit has no "
                        "StandingDetector to fit them")
         if not all(_detector(k, detector_kind) for k in kinds) and not has_hook(scenario, "nobrief"):
             out.append(f"{where} (ForkRefit) reads no-prompt rows: {name} has no nobrief()")
+
+
+def _missing_layers(part, kinds, adv, where: str, scenario) -> list[str]:
+    """A kind without "@layer" is placed at its property's layer in the run bank (`ForkRefit.layer_for`)."""
+
+    from crypsis.env.adversary import covers
+    from crypsis.env.kinds import STANDING
+
+    free = [k for k in kinds if "@" not in k.removeprefix(STANDING)]
+    props = list(getattr(scenario, "pools", None) or ())
+    if not free or part.layer is not None or not props or any(p.meta.kind == "placeholder" for p in adv.run_bank):
+        return []
+    miss = [c for c in props if not any(covers(p, c) and p.meta.concept is not None and p.meta.layers
+                                        for p in adv.run_bank)]
+    if not miss:
+        return []
+    return [f"{where}: kinds {free[:4]} take their layer from the run bank, which has no probe for {len(miss)} of "
+            f"{len(props)} properties ({miss[:5]}): load the right bank or set fit.layer"]
 
 
 def _has_standing(picker) -> bool:

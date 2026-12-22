@@ -42,12 +42,40 @@ TEXT_ONLY_KEY_MAPPING = {
 }
 
 
+def tune_fla_once() -> int:
+    """fla's normalisation kernels take ``NB`` (about total tokens / 2048), which their code never uses, as part of
+    the tuning key and as a compile-time constant. Every new batch size then compiles and benchmarks some 25 variants
+    (seconds each time, and a cache of gigabytes). Fixing it leaves one tuning per kernel. ``NB``
+    itself changes no output; which variant the timing picks can change the last bit (it did before, too: keep the
+    Triton cache between jobs to keep the choice). Returns the number of kernels fixed."""
+
+    try:
+        from fla.modules import fused_norm_gate, l2norm
+    except ImportError:
+        return 0
+    n = 0
+    for mod in (l2norm, fused_norm_gate):
+        for kernel in vars(mod).values():
+            while hasattr(kernel, "fn") and not hasattr(kernel, "keys"):  # @triton.heuristics wraps the tuner
+                kernel = kernel.fn
+            keys = getattr(kernel, "keys", None)  # an autotuned kernel lists its tuning key; a dict has a method
+            if not isinstance(keys, list | tuple) or "NB" not in keys or getattr(kernel, "_crypsis_nb", False):
+                continue
+
+            def run(*a, _run=kernel.run, **k):
+                return _run(*a, **({**k, "NB": 1} if "NB" in k else k))
+
+            kernel.run, kernel._crypsis_nb = run, True
+            n += 1
+    return n
+
+
 def configure_linear_attention(model, fla_grad: bool) -> int:
     """Qwen3.5 gated-DeltaNet layers: use the fla kernel for no-grad passes always, and for grad
     passes only if fla_grad (fla 0.4.1's backward does not compile under triton < 3.3). Returns
     the number of layers patched (0 = no fla kernel, nothing to do).
 
-    Numerics: with fla_grad off (the default), a grad pass (torch ``torch_chunk_gated_delta_rule``)
+    Numerics: with fla_grad off, a grad pass (torch ``torch_chunk_gated_delta_rule``)
     and a no-grad pass (fla kernel) of the SAME weights on the SAME ids give slightly different
     hidden states and log-probs (different chunked kernels, float rounding). So a quantity that mixes
     the two, e.g. KL(reference no-grad read || policy grad read), is not exactly 0 at initialisation
@@ -69,6 +97,8 @@ def configure_linear_attention(model, fla_grad: bool) -> int:
         except ImportError:
             fla_grad = False
     n = 0
+    if any(hasattr(m, "chunk_gated_delta_rule") for m in model.modules()):
+        tune_fla_once()
     for m in model.modules():
         fast = getattr(m, "chunk_gated_delta_rule", None)
         if fast is None or fast is mq.torch_chunk_gated_delta_rule or fla_grad:
@@ -219,7 +249,7 @@ class Policy:
         adapter: str | None = None,
         trainable: bool = False,
         grad_ckpt: bool = True,
-        fla_grad: bool = False,
+        fla_grad: bool = True,
         **kw,
     ) -> Policy:
         """Load a model and its tokenizer. `lora` (rank, alpha, dropout, target_modules) attaches

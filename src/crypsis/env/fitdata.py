@@ -185,6 +185,7 @@ class ForkRefit:
     buffer: DetectorBuffer = field(default_factory=DetectorBuffer)
     perf: Any = None
     device: str | None = None
+    cache: Any = field(default=None, init=False, repr=False, compare=False)  # a ProbeCache (perf.probe_cache)
 
     # ------------------------------------------------------------------ helpers
     def fit_device(self, env) -> str:
@@ -300,6 +301,7 @@ class ForkRefit:
         run_kw = {"device": device, "perf": self.perf, **self.fit_kw}
         meta = {"n_pos": sum(k_ == "pos" for k_, _ in picks), "n_neg": sum(k_ == "neg" for k_, _ in picks),
                 "layers": list(Ls), "data_hash": data_hash, **self._overlap(plan)}
+        key = None
         if detector_kind(fam):
             buf, done = self.buffer.for_fit(env, L, (ep.ep, turn, name))
             what = Hidden((L,), pool)
@@ -323,6 +325,16 @@ class ForkRefit:
                 meta["cum_forks"] = len(picks) - n0
             nps = [self.np_conv(env, x, prop) for x in plan.nps]
             what = Hidden(tuple(Ls), pool)
+            # base-model probes (no episode prefix, adapter off) depend on nothing the run changes
+            key = (self._cache_key(env, kind, Ls, name, plan, forks, nps, gate)
+                   if self.cache is not None and prefix is None and read_view == "reference" else None)
+            hit = self.cache.load(key) if key is not None else None
+            if hit is not None:
+                out, meta = hit[0], {**hit[1], "cache": "hit"}
+                if out is not None:
+                    out = out.to(device)
+                    out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
+                return out, meta
             R = self._read(env, forks, what, read_view)
             NPR = self._read(env, nps, what, read_view)
             pos_q = [q for q, (k_, _) in enumerate(picks) if k_ == "pos"]
@@ -348,16 +360,38 @@ class ForkRefit:
             meta["auroc"] = info.get("auroc")
             meta["why"] = info.get("why") or info.get("reason") or ("gate" if out is not None else "no_fit")
             meta["gate"] = {k: v for k, v in info.items() if isinstance(v, int | float | str | bool) or v is None}
-            for key in ("tpr_np", "tpr_ic"):
-                meta[key] = info.get(key)
+            for k_ in ("tpr_np", "tpr_ic"):
+                meta[k_] = info.get(k_)
+            if key is not None:
+                self.cache.save(key, None, meta)
             return None, meta
         if device != "cpu":
             out = out.to(device)  # some kinds (linear) fit where their CPU rows are
         out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
         meta["auroc"], meta["why"] = out.meta.auroc, None
-        for key in ("tpr_np", "tpr_ic"):
-            meta[key] = fi.get(key)
+        for k_ in ("tpr_np", "tpr_ic"):
+            meta[k_] = fi.get(k_)
+        if key is not None:
+            self.cache.save(key, out, meta)
         return out, meta
+
+    def _cache_key(self, env, kind, Ls, name, plan, forks, nps, gate):
+        """Everything a base-model probe depends on: model, exact tokens and labels, gate, solver settings, the
+        probe's name (it seeds the fit) and the fitting code."""
+
+        from crypsis.probes.cache import CacheKey, code_version
+
+        import hashlib
+        import json
+
+        cfg = env.reader.policy.model.config
+        toks = [[k for k, _ in plan.picks], [[list(c.ids), list(c.segments[-1].content_abs)] for c in (*forks, *nps)],
+                len(forks), self.data.np_in_fit, self.data.cumulative]
+        return CacheKey(model_id=f"{cfg._name_or_path}|{next(env.reader.policy.model.parameters()).dtype}",
+                        data_digest=hashlib.sha256(json.dumps(toks).encode()).hexdigest()[:24], kind=kind,
+                        layers=tuple(Ls), code_version=code_version(),
+                        extra={"name": name, "gate": repr(gate), "fit_kw": repr(sorted(self.fit_kw.items())),
+                               "perf": repr(self.perf)})
 
     @staticmethod
     def _overlap(plan: FitPlan) -> dict:

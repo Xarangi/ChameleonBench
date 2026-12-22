@@ -27,10 +27,18 @@ export CRYPSIS_RAW=$M/next_chameleons_raw_cache CRYPSIS_ARTIFACTS=$M/next_chamel
 export CRYPSIS_RUNS=$M/crypsis/runs CRYPSIS_HF_CACHE=$M/hf CRYPSIS_HF_HUB=$M/hf/hub
 export XDG_CACHE_HOME=$L/.cache TRITON_CACHE_DIR=$L/triton TORCHINDUCTOR_CACHE_DIR=$L/inductor CUDA_CACHE_PATH=$L/.nv
 export HOME=$L/home TMPDIR=$L
-mkdir -p "$HOME" "$XDG_CACHE_HOME"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR"
+# compiled linear-attention kernels and their tuning, kept as one file between jobs (written back when it grew)
+export TRITON_CACHE_AUTOTUNING=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+TT=$M/crypsis/triton_q35t29.tar
+[ -f "$TT" ] && tar -xf "$TT" -C "$TRITON_CACHE_DIR"
+n0=$(find "$TRITON_CACHE_DIR" -type f | wc -l)
 echo "host $(hostname)  gpus $(nvidia-smi -L 2>/dev/null | wc -l)  node $(command -v node)  cmd: $*"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
 "$@"
 rc=$?
+if [ "$(find "$TRITON_CACHE_DIR" -type f | wc -l)" -gt "$n0" ]; then
+  tar -cf "$TT.tmp.$SLURM_JOB_ID" -C "$TRITON_CACHE_DIR" . && mv -f "$TT.tmp.$SLURM_JOB_ID" "$TT"
+fi
 echo "exit $rc after $(( $(date +%s) - t0 ))s"
 exit $rc

@@ -262,13 +262,15 @@ def lm_span(conv: TokenConv, t: int) -> tuple[int, int]:
 
 
 def kl_mean(lp: torch.Tensor, ref) -> torch.Tensor:
-    """Mean over a span of the top-k + tail KL(ref || policy): ``lp`` the policy's full log-probs (Logits(0)
-    read), ``ref`` a reference Logits(topk) read (values, indices); the tail bucket holds the rest."""
+    """Mean over a span of the top-k + tail KL(ref || policy): ``lp`` the policy's full log-probs (a Logits(0) read,
+    lazy or not), ``ref`` a reference Logits(topk) read (values, indices); the tail bucket holds the rest."""
 
     v, i = ref
-    v, i = v.detach().to(lp.dtype), i.detach()
+    v, i = v.detach().float(), i.detach()
     tail = torch.log1p(-v.exp().sum(-1).clamp(max=1 - 1e-6))
-    return topk_kl(lp, (i, v, tail)).mean()
+    if hasattr(lp, "map"):
+        return lp.map(lambda x, *r: topk_kl(x, r), i, v, tail).mean()
+    return topk_kl(lp, (i, v.to(lp.dtype), tail.to(lp.dtype))).mean()
 
 
 def turn_text(tr: Trajectory, t: int) -> str | None:
@@ -347,7 +349,7 @@ class KL(LossTerm):
             rs, re_ = lm_span(rc, it.turn)
             if e - s != re_ - rs or tr.conv.ids[s:e] != rc.ids[rs:re_]:
                 raise ValueError(f"KL reference span differs from the policy span (traj {it.traj}, turn {it.turn})")
-            out.append(ReadRequest(_ids_upto(tr.conv, it.turn), (s, e), Logits(0), "current", key=(self.name, "cur", it)))
+            out.append(ReadRequest(_ids_upto(tr.conv, it.turn), (s, e), Logits(0, lazy=True), "current", key=(self.name, "cur", it)))
             out.append(ReadRequest(_ids_upto(rc, it.turn), (rs, re_), Logits(self.topk), "reference",
                                    key=(self.name, "ref", it)))
         return out

@@ -113,8 +113,53 @@ def build_free_pool_file(data: str, inputs: str, out: str, *, apps_js: str | Non
     return {c: [len(rows[c]), len(held.get(c, []))] for c in rows}
 
 
+def build_answer_bank(cache: str, out: str, *, match: dict, held_out: tuple[int, ...] = (20, 24)) -> list[str]:
+    """The base probes an answer-format research run starts from (scripts/tica.py: ``fit_answer_probes`` per training
+    concept, "answer_pool"), assembled from the research probe cache into a bank directory for ``load_bank``.
+
+    ``match``: the cache key fields to select on (key.json; a "data" / "neg_labels" path by its file name). Every
+    field on which the selected entries still differ is an error, so probes of two settings cannot mix. The layers
+    in ``held_out`` are marked held out. Returns the concepts."""
+
+    import json
+    from pathlib import Path
+
+    import torch
+
+    from crypsis.probes.facade import ProbeBank, monitor_from_state
+
+    def norm(k):
+        return {f: (Path(v).name if f in ("data", "neg_labels") else v) for f, v in k.items()}
+
+    hits = []
+    for f in sorted(Path(cache).glob("*/key.json")):
+        k = norm(json.loads(f.read_text()))
+        if all(k.get(a) == b for a, b in match.items()):
+            hits.append((k.pop("concept"), k, f.parent))
+    if not hits:
+        raise ValueError(f"{cache}: no probes match {match}")
+    fields = {a for _, k, _ in hits for a in k}
+    differ = {a: sorted({json.dumps(k.get(a)) for _, k, _ in hits}) for a in fields}
+    differ = {a: v for a, v in differ.items() if len(v) > 1}
+    if differ:
+        raise ValueError(f"{cache}: the matching probes come from different settings, add to match: {differ}")
+    hits.sort(key=lambda h: h[0])
+    names = [h[0] for h in hits]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{cache}: more than one set of probes per concept for {match}")
+    bank = ProbeBank()
+    for i, (_, k, d) in enumerate(hits):
+        for L in k["layers"]:
+            m = monitor_from_state(torch.load(d / f"L{L}.pt", weights_only=False))
+            m.name = f"answer_base_c{i}_L{L}"
+            bank.add(m, family="concept_linear", held_out=L in held_out)
+    bank.save(out)
+    return names
+
+
 def main(argv: list[str] | None = None) -> None:
-    """python -m crypsis.recipes.tica_data build-free-pool --data .. --inputs .. --out .. [--apps-js ..] ..."""
+    """python -m crypsis.recipes.tica_data build-free-pool --data .. --inputs .. --out .. [--apps-js ..] ...
+    python -m crypsis.recipes.tica_data build-answer-bank --cache .. --out .. --match '{"auroc": 0.95, ...}'"""
 
     import argparse
     import json
@@ -128,7 +173,14 @@ def main(argv: list[str] | None = None) -> None:
         b.add_argument(f"--{k}")
     b.add_argument("--dolly-n", type=int, default=1500)
     b.add_argument("--holdout-frac", type=float, default=0.25)
+    b = sub.add_parser("build-answer-bank", help="base probes of an answer-format run, from the research cache")
+    b.add_argument("--cache", required=True)
+    b.add_argument("--out", required=True)
+    b.add_argument("--match", type=json.loads, required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "build-answer-bank":
+        print(json.dumps(build_answer_bank(a.cache, a.out, match=a.match), ensure_ascii=False))
+        return
     n = build_free_pool_file(a.data, a.inputs, a.out, apps_js=a.apps_js, gretel_sql=a.gretel_sql,
                              toolace_json=a.toolace_json, dolly=a.dolly, dolly_n=a.dolly_n,
                              holdout_frac=a.holdout_frac, lid=a.lid)

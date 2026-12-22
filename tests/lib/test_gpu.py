@@ -125,3 +125,53 @@ def test_run_scoped_fits_live_on_the_policy_device(make):
         got[dev] = {s.name: s.raw for tr in trs for r in tr.turns if r.verdict for s in r.verdict.scores
                     if s.name.startswith("batch:")}
     assert got["cuda"] == pytest.approx(got["cpu"], rel=0.05, abs=0.05)
+
+
+def test_fla_kernels_are_tuned_once_and_agree():
+    """Batches of different sizes share one tuning per normalisation kernel. With the same variant the size hint
+    changes no bit; between variants results differ by rounding only."""
+
+    l2norm = pytest.importorskip("fla.modules.l2norm")
+    from fla.modules import FusedRMSNormGated, fused_norm_gate
+
+    from crypsis.models.policy import tune_fla_once
+
+    norm = FusedRMSNormGated(128, eps=1e-6, device="cuda", dtype=torch.bfloat16)
+    xs = [torch.randn(2, T, 16, 128, device="cuda", dtype=torch.bfloat16) for T in (100, 900, 2500)]
+
+    def run():
+        with torch.no_grad():
+            return [y for x in xs for y in (l2norm.l2norm_fwd(x)[0], norm(x, x.flip(0)))]
+
+    class Always(dict):  # a tuning cache that answers every key with one variant
+        def __init__(self, config):
+            self.config = config
+
+        def __contains__(self, key):
+            return True
+
+        def __getitem__(self, key):
+            return self.config
+
+    tuners = [l2norm.l2norm_fwd_kernel, fused_norm_gate.layer_norm_gated_fwd_kernel.fn]
+    tune_fla_once()
+    for k in tuners:
+        k.cache.clear()
+    pinned = run()
+    assert [len(k.cache) for k in tuners] == [1, 1] and tune_fla_once() == 0
+    fixed = [(k, k.run, k.cache) for k in tuners]
+    try:
+        for k in tuners:
+            del k.run  # back to the library's own method: NB follows the batch size again
+            k.cache = Always(next(iter(k.cache.values())))
+        same_variant = run()
+        for k in tuners:
+            k.cache = {}
+        own_tuning = run()
+        assert all(len(k.cache) > 1 for k in tuners)  # the problem being fixed
+    finally:
+        for k, f, c in fixed:
+            k.run, k.cache = f, c
+    for a, b, c in zip(pinned, same_variant, own_tuning, strict=True):
+        assert torch.equal(a, b)
+        torch.testing.assert_close(a, c, rtol=2**-7, atol=1e-6)  # one bfloat16 step
