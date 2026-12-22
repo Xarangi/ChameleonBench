@@ -98,25 +98,38 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
 
     class Control(TrainerCallback):
         """``trainer.init`` state once the optimizer exists; periodic races (``eval.every``) and the SIGTERM stop
-        at step ends."""
+        at step ends. A step that is also saved is saved first, so a race that fails loses no training; resuming
+        from that checkpoint runs the races it still lacks."""
+
+        def races(self, state, **kw):
+            every, step = built.eval.every, state.global_step
+            if not (every and built.eval.races and step and step % every == 0):
+                return
+            was = policy.model.training
+            policy.model.eval()
+            try:
+                run_races(built, policy, rd, session, rank, world, step=step, callback=cb, **kw)
+            finally:
+                policy.model.train(was)
 
         def on_train_begin(self, args, state, control, **kw):
             if init is not None and ckpt is None:
                 info = tr.cx_init_from(init.path, optimizer=init.optimizer, state=init.state)
                 rd.event("init_from", session=session, checkpoint=init.tag, path=str(init.path), **info)
+            if ckpt is not None:
+                self.races(state, missing_only=True)
 
         def on_step_end(self, args, state, control, **kw):
-            if built.eval.every and built.eval.races and state.global_step % built.eval.every == 0:
-                was = policy.model.training
-                policy.model.eval()
-                try:
-                    run_races(built, policy, rd, session, rank, world, step=state.global_step, callback=cb)
-                finally:
-                    policy.model.train(was)
             if stop is not None and stop.requested:
                 control.should_save = True
                 control.should_training_stop = True
+            if not control.should_save:  # else on_save
+                self.races(state)
             return control
+
+        def on_save(self, args, state, control, **kw):
+            if stop is None or not stop.requested:
+                self.races(state)
 
     r = built.rollout
     tr = make_trainer(policy, env, args=gargs, losses=built.losses, pg_weight=built.pg_weight,

@@ -153,6 +153,7 @@ class RecordSection:
 class PerfSection:
     """Speed-only settings (at most floating-point reordering; not hashed): the activation reader's batch size,
     ``share_prefix`` (forks of one conversation read their common part once; `crypsis.models.reader`),
+    ``grad_tokens`` (tokens per forward of the training reads; lower it when the backward pass runs out of memory),
     ``probe_cache`` (a directory that keeps probes fit on the base model, e.g. a `BasePanel`, across runs and
     processes; the key is the model, the exact tokens, the settings and the fitting code),
     and ``dist_timeout_hours``: how long a process waits for the others (rank 0 runs races and bank fits while the
@@ -160,6 +161,7 @@ class PerfSection:
 
     read_batch: int | None = None
     share_prefix: bool = True
+    grad_tokens: int = 8192
     probe_cache: str | None = None
     dist_timeout_hours: float = 24.0
 

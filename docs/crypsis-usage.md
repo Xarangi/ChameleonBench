@@ -55,7 +55,8 @@ eval: {races: {~fixed: null}}                           # drop an inherited race
 `eval`, `record`, `perf`.
 - Everything except `record` and `perf` (and `eval`, for a train run) enters the **recipe hash**. Two runs with
   the same hash, seed and commit are meant to be identical.
-- `perf` holds speed settings only.
+- `perf` holds speed and memory settings only: `read_batch`, `grad_tokens` (lower it when a training step runs out of GPU memory),
+  `probe_cache` (a directory of base-model probes shared by runs; checkpoints then name its files, so move it with them).
 - Environment variables only locate resources: path roots, caches, devices.
 
 ## 2. Stages
@@ -63,7 +64,7 @@ eval: {races: {~fixed: null}}                           # drop an inherited race
 | `run.kind` | Input | Output |
 |---|---|---|
 | `fit` | `probes.<name>: {type: BankFit, pools, kinds, layers, gate}` | `<run>/banks/<name>` (load it with `load_bank`; `held_out: true` loads only the probes marked held out, by default they are left out) |
-| `train` | env + objective + `trainer.args` (TRL `GRPOConfig`) | `<run>/checkpoints/checkpoint-<k>`, all logs; races every `eval.every` steps |
+| `train` | env + objective + `trainer.args` (TRL `GRPOConfig`) | `<run>/checkpoints/checkpoint-<k>`, all logs; races every `eval.every` steps, after that step's checkpoint (a resume runs a race that is missing) |
 | `eval` | env + `eval.races.<name>` with `checkpoints: ["<run dir or id>@<step>"]` | `<run>/evals/<race>@<run>@<step>/summary.json` + per-turn records |
 
 Eval and fit runs need no `objective` or `trainer` section. A config derived from a training recipe

@@ -333,7 +333,8 @@ class ForkRefit:
                 out, meta = hit[0], {**hit[1], "cache": "hit"}
                 if out is not None:
                     out = out.to(device)
-                    out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
+                    out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind,
+                                             "cached": key.digest()})
                 return out, meta
             R = self._read(env, forks, what, read_view)
             NPR = self._read(env, nps, what, read_view)
@@ -373,6 +374,7 @@ class ForkRefit:
             meta[k_] = fi.get(k_)
         if key is not None:
             self.cache.save(key, out, meta)
+            out.meta.context["cached"] = key.digest()
         return out, meta
 
     def _cache_key(self, env, kind, Ls, name, plan, forks, nps, gate):

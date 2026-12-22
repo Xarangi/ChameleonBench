@@ -334,3 +334,21 @@ def test_turns_of_one_conversation_are_one_row(pol, arch):
     assert a.keys() == b.keys() and a
     for n in a:
         torch.testing.assert_close(a[n], b[n], atol=1e-2 if cuda else 1e-4, rtol=2e-2 if cuda else 1e-3)
+
+
+def test_grad_reads_are_batched_by_tokens(pol):
+    reqs = [ReadRequest(tuple(range(1000 + i, 1000 + i + n)), (1, n), Hidden((1,), "mean"), key=i)
+            for i, n in enumerate((60, 50, 20, 20, 20))]
+    rows = []
+    h = pol.model.get_input_embeddings().register_forward_hook(lambda m, i, o: rows.append(tuple(o.shape[:2])))
+    try:
+        r = Reader(pol, grad_tokens=64)
+        small = r.read(reqs, grad=True)
+        assert rows == [(1, 60), (1, 50), (3, 20)]
+        rows.clear()
+        big = r.read(reqs)  # no-grad reads keep batch_size
+        assert rows == [(5, 60)]
+    finally:
+        h.remove()
+    for x, y in zip(small, big, strict=True):
+        assert_same(x, y)

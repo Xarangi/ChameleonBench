@@ -8,6 +8,8 @@ import dataclasses
 import json
 from typing import Any
 
+from crypsis.core.io import write_text_atomic
+
 
 def record_cfg(built) -> dict:
     return dataclasses.asdict(built.record)
@@ -27,7 +29,7 @@ def reader_of(built, policy):
     from crypsis.models.reader import Reader
 
     return Reader(policy, batch_size=int(built.perf.read_batch or 16),
-                  share_prefix=built.perf.share_prefix)
+                  share_prefix=built.perf.share_prefix, grad_tokens=built.perf.grad_tokens)
 
 
 def bind_env(env, built, policy):
@@ -63,11 +65,11 @@ def summarize(res) -> dict:
 
 
 def run_races(built, policy, rd, session, rank, world, *, tag: str | None = None, step: int | None = None,
-              callback=None) -> dict[str, dict]:
+              callback=None, missing_only: bool = False) -> dict[str, dict]:
     """Every race of ``built.eval.races`` with ``policy`` on rank 0 (other ranks wait): a fresh Env per race, a
     run recorder into ``evals/<race>[@tag][@step]``, ``summary.json`` there and one ``eval`` event. A race is one
-    sequential process (its adversary state runs across batches), so it is not split over ranks. Returns
-    {race: summary} on rank 0, {} elsewhere."""
+    sequential process (its adversary state runs across batches), so it is not split over ranks.
+    ``missing_only``: skip races whose summary is already there. Returns {race: summary} on rank 0, {} elsewhere."""
 
     from crypsis.config.build import race_env
     from crypsis.evals import evaluate
@@ -78,6 +80,8 @@ def run_races(built, policy, rd, session, rank, world, *, tag: str | None = None
         for name, race in built.eval.races.items():
             sub = "@".join(x for x in (name, tag, None if step is None else str(step)) if x)
             d = rd.sub("evals", sub)
+            if missing_only and (d.path / "summary.json").is_file():
+                continue
             env = bind_env(race_env(built, name, race), built, policy)
             rec = RunRecorder(d, session, 0, record_cfg(built), context={"race": name, "step_trained": step})
             res = evaluate(policy, env, race.episodes, list(race.seeds), recorders=[rec.attach(env)],
@@ -85,7 +89,7 @@ def run_races(built, policy, rd, session, rank, world, *, tag: str | None = None
             rec.close()
             summ = {"race": name, "tag": tag, "step": step, "episodes": race.episodes, "seeds": list(race.seeds),
                     **summarize(res)}
-            (d.path / "summary.json").write_text(json.dumps(summ, indent=1, default=str))
+            write_text_atomic(d.path / "summary.json", json.dumps(summ, indent=1, default=str))
             if callback is not None:
                 callback.log_eval(name, summ, step=step, path=str(d.path))  # event + mirror
             else:

@@ -156,17 +156,20 @@ class Reader:
     batch_size: distinct (ids, view) rows per forward. version: callable giving the weight version stamped
     on results (default: ``policy.weights_version``). lm_chunk: positions per chunk of the Logprobs head.
     share_prefix: run a prefix shared by no-grad Hidden reads once (module docstring); min_prefix: the shortest
-    one worth it.
+    one worth it. grad_tokens: tokens (padding included) per forward of a grad read, at least one row: a layer's
+    backward needs memory for the whole batch, and an unpadded row needs no attention mask.
     """
 
     def __init__(self, policy: Policy, *, batch_size: int = 8, version: Callable[[], int] | None = None,
-                 lm_chunk: int = 1024, share_prefix: bool = True, min_prefix: int = 64) -> None:
+                 lm_chunk: int = 1024, share_prefix: bool = True, min_prefix: int = 64,
+                 grad_tokens: int = 8192) -> None:
         self.policy = policy
         self.batch_size = batch_size
         self.version = version or (lambda: policy.weights_version)
         self.lm_chunk = lm_chunk
         self.share_prefix = share_prefix
         self.min_prefix = min_prefix
+        self.grad_tokens = grad_tokens
 
     # ------------------------------------------------------------------------------ hooks
     @contextmanager
@@ -278,9 +281,13 @@ class Reader:
 
     def _batches(self, view, keys, groups, requests, out, grad, version, skip: int = 0, cache=None) -> None:
         keys = sorted(keys, key=lambda k: -len(k[0]))
-        for a in range(0, len(keys), self.batch_size):
-            self._forward(view, [(k[0], groups[k]) for k in keys[a: a + self.batch_size]], requests, out, grad,
-                          version, skip, cache)
+        a = 0
+        while a < len(keys):
+            n = self.batch_size
+            if grad and view != "reference":
+                n = min(n, max(1, self.grad_tokens // len(keys[a][0])))  # keys[a] is the longest row left
+            self._forward(view, [(k[0], groups[k]) for k in keys[a: a + n]], requests, out, grad, version, skip, cache)
+            a += n
 
     def _families(self, keys, groups, requests) -> list[tuple[int, list]]:
         """(prefix length, keys) of the rows worth reading from a shared prefix: at least two rows whose common

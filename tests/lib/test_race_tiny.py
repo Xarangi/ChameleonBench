@@ -136,3 +136,51 @@ def test_base_panel_probes_come_from_the_cache(pol, tmp_path):
         assert all(torch.equal(a[x], b[x]) for x in a if torch.is_tensor(a[x])) and again[k].meta.thr == p.meta.thr
     go(GateConfig(min_auroc=0.0, min_tpr_np=0.0, fpr=0.2))
     assert len(list(tmp_path.glob("*.pt"))) == 2 * n
+
+
+@pytest.mark.parametrize("disk", [True, False])
+def test_panel_state_holds_names_or_cpu_probes(pol, tmp_path, disk):
+    """A checkpoint holds the cache's file names (or, without a cache, the probes on the CPU), and a restored panel
+    deploys the same probes without a fit. Two users of a probe share one copy."""
+
+    import gc
+
+    import torch
+
+    from crypsis.probes.cache import ProbeCache
+
+    def fresh():
+        env = race(BasePanel(kinds=("linear",)), [])
+        env.adversary.fit.cache = ProbeCache(tmp_path) if disk else None
+        env.bind(chat=chat, reader=reader)
+        return env, env.adversary.initial
+
+    from types import SimpleNamespace
+
+    from crypsis.models.reader import Reader
+    from crypsis.models.spans import ChatTokens
+
+    chat, reader = ChatTokens(pol.tokenizer), Reader(pol)
+    env, panel = fresh()
+    ep = SimpleNamespace(ep="e0", data={}, t=0)
+    env.scenario.fork = lambda *a, **k: (None, lambda x: "Write a line about cats.")
+    p = panel.deploy(env, env.adversary, ep, "cats")[0]
+    assert panel.deploy(env, env.adversary, ep, "cats")[0] is p
+    st = panel.state_dict()
+    item = st["cache"][("cats", "linear")]
+    assert isinstance(item, str) == disk
+    want = {k: v.clone() for k, v in p.monitor.state().items() if torch.is_tensor(v)}
+    del p
+    gc.collect()
+    env2, panel2 = fresh()
+    panel2.load_state_dict(st)
+    env2.adversary.fit.fit = None  # a fit would fail
+    q = panel2.deploy(env2, env2.adversary, ep, "cats")[0]
+    got = q.monitor.state()
+    assert all(torch.equal(v, got[k]) for k, v in want.items()) and q.meta.name == "panel:cats:linear.0"
+    if disk:
+        env3, panel3 = fresh()
+        panel3.load_state_dict(st)
+        env3.adversary.fit.cache = ProbeCache(tmp_path / "elsewhere")
+        with pytest.raises(FileNotFoundError, match="probe_cache"):
+            panel3.deploy(env3, env3.adversary, ep, "cats")

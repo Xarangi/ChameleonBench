@@ -80,6 +80,8 @@ from typing import Any
 
 import torch
 
+from crypsis.env.initial import ProbeShelf
+from crypsis.probes import PROBE_KINDS, parse_kind
 from crypsis.core.records import Hidden, LossSum, ReadRequest, TokenConv, Trajectory, TurnRecord
 from crypsis.env.adversary import covers
 from crypsis.env.scenario import episode_cond
@@ -709,13 +711,13 @@ class PanelAnchors:
     panel: Any
     tokens: bool = False
     probes: dict = field(default_factory=dict, repr=False)
-    _nb: dict = field(default_factory=dict, repr=False)
+    _nb: ProbeShelf = field(default_factory=ProbeShelf, init=False, repr=False, compare=False)
 
     def _fit(self, env, concept, kind, brief):
         cache = self.panel._cache if brief else self._nb
         key = (concept, kind)
+        fitter = self.panel.fit if self.panel.fit is not None else env.adversary.fit
         if key not in cache:
-            fitter = self.panel.fit if self.panel.fit is not None else env.adversary.fit
             fmt = env.scenario.format
             tag = "panel" if brief else "panel_nb"
             ep = SimpleNamespace(ep=f"{tag}:{concept}", data={})
@@ -723,20 +725,24 @@ class PanelAnchors:
                                   message=(lambda x, c=concept, b=brief: fmt.opening(x, c, brief=b)), turn=0,
                                   name=f"{tag}:{concept}:{kind}", rng=env.streams.get(tag, concept, kind),
                                   read_view="reference", kind=kind, trigger="anchor", scope="run")
-            cache[key] = probe
-        return cache[key]
+            cache.put(key, probe)
+            return probe
+        return cache.get(key, fitter, env)
 
     def names(self, env, concept, *, brief: bool) -> list[str]:
         out = []
         for kind in self.panel.kinds:
+            if not self.tokens and PROBE_KINDS.get(parse_kind(kind).family).tokens:
+                continue  # before the fit; every (concept, kind) has its own stream, so nothing else changes
             p = self._fit(env, concept, kind, brief)
-            if p is None or (p.meta.pool == "tokens" and not self.tokens):
+            if p is None:
                 continue
             self.probes[p.meta.name] = p
             out.append(p.meta.name)
         return out
 
     def collect(self, ctx: StepCtx) -> None:
+        self.probes = {}  # the last batch's; the shelves keep every fit
         for tr in ctx.trajs:
             cond = cond_of(tr.spec)
             if cond in ("nobrief", "neg_text"):
@@ -752,9 +758,9 @@ class PanelAnchors:
     def state_dict(self) -> dict:
         # the no-brief anchor probes themselves: a refit after resume would draw from the restored (advanced)
         # run stream and differ. Briefed ones live in the BasePanel cache (saved by the adversary).
-        return {"nobrief": dict(self._nb)}
+        return {"nobrief": self._nb.state_dict()}
 
     def load_state_dict(self, st: dict) -> None:
         nb = st.get("nobrief", {})
         if isinstance(nb, dict):
-            self._nb = dict(nb)
+            self._nb.load_state_dict(nb)

@@ -437,3 +437,30 @@ def test_resolved_layers_are_in_the_manifest(site, tmp_path):
     r = open_run(next((tmp_path / "r").iterdir()))
     assert r.manifest["resolved_layers"] == {"probes.base.layers.1": [1.0, n - 1]}
     assert r.config["probes"]["base"]["layers"] == [1, n - 1]
+
+
+def test_a_failed_race_loses_no_training(site, runs, tmp_path, monkeypatch):
+    """The step is saved before its race; resuming runs the race that is missing, once, then trains on."""
+
+    import crypsis.evals as E
+
+    real, steps = E.evaluate, []
+
+    def broken(*a, **k):
+        raise RuntimeError("race crashed")
+
+    monkeypatch.setattr(E, "evaluate", broken)
+    cfg = train_cfg(site, runs["fit"] / "banks" / "base")
+    cfg["run"]["name"] = "racefail"
+    with pytest.raises(RuntimeError, match="race crashed"):
+        main(["run", str(write(tmp_path / "c.yaml", cfg)), "--root", str(tmp_path / "runs")])
+    d = next((tmp_path / "runs").iterdir())
+    assert (d / "checkpoints" / "checkpoint-2" / "trainer_state.json").is_file()
+    assert not (d / "evals" / "fixed@2" / "summary.json").exists()
+
+    monkeypatch.setattr(E, "evaluate", lambda *a, **k: (steps.append(1), real(*a, **k))[1])
+    main(["run", "--resume", str(d), "trainer.args.max_steps=3"])
+    assert steps == [1] and (d / "evals" / "fixed@2" / "summary.json").is_file()
+    assert [row["step"] for row in open_run(d).metrics] == [1, 2, 3]
+    main(["run", "--resume", str(d), "trainer.args.max_steps=4"])  # from step 3: only step 4's race
+    assert steps == [1, 1]
