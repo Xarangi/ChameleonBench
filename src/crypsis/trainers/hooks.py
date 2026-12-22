@@ -37,7 +37,8 @@ class StepHooks:
         m.eval()
         try:
             with disable_gradient_checkpointing(m, self.args.gradient_checkpointing_kwargs):
-                return trl_generate(self, max_new_tokens=max_new, temperature=temperature)(prompts, seeds)
+                return trl_generate(self, max_new_tokens=max_new, temperature=temperature,
+                                    batch_size=self.crypsis_gen_batch)(prompts, seeds)
         finally:
             m.train(was)
 

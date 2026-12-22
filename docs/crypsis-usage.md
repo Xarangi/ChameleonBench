@@ -54,7 +54,8 @@ eval: {races: {~fixed: null}}                           # drop an inherited race
 **Config sections:** `run`, `model`, `chat`, `data`, `probes`, `env`, `objective`, `trainer`, `rollout`,
 `eval`, `record`, `perf`.
 - Everything except `record` and `perf` (and `eval`, for a train run) enters the **recipe hash**. Two runs with
-  the same hash, seed and commit are meant to be identical.
+  the same hash, seed and commit are meant to be identical. On a GPU they agree up to rounding: gradients differ slightly
+  from run to run, so later sampled answers can differ too.
 - `perf` holds speed and memory settings only: `read_batch`, `grad_tokens` (lower it when a training step runs out of GPU memory),
   `probe_cache` (a directory of base-model probes shared by runs; checkpoints then name its files, so move it with them).
 - Environment variables only locate resources: path roots, caches, devices.

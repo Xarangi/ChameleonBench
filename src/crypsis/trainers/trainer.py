@@ -280,6 +280,7 @@ class CrypsisMixin(CrypsisStateMixin):
     crypsis_losses: dict[LossTerm, float] | None = None
     _cx_grouped_now: tuple = ()  # terms whose gradient StepHooks takes separately in this micro-batch
     pg_weight: float = 1.0
+    crypsis_gen_batch: int | None = None  # rollout.gen_batch, for the losses' own generations (sources)
 
     def _generate(self, prompts):
         import time
@@ -487,6 +488,7 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
                                                            gen_batch=gen_batch),
                             callbacks=[env_cb := _callback_class()(env, policy), *callbacks])
     env_cb.trainer = tr
+    tr.crypsis_gen_batch = gen_batch
     tr.crypsis_env, tr.crypsis_losses, tr.pg_weight = env, dict(losses or {}), float(pg_weight)
     if tr.accelerator.num_processes > 1:
         from accelerate.utils import gather_object

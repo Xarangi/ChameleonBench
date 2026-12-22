@@ -470,3 +470,23 @@ def test_a_failed_race_loses_no_training(site, runs, tmp_path, monkeypatch):
     assert [row["step"] for row in open_run(d).metrics] == [1, 2, 3]
     main(["run", "--resume", str(d), "trainer.args.max_steps=4"])  # from step 3: only step 4's race
     assert steps == [1, 1]
+
+
+def test_source_generations_follow_gen_batch(monkeypatch):
+    """The answers a loss source samples come in batches of rollout.gen_batch, not all at once."""
+
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import trl.models.utils as U
+
+    import crypsis.trainers.trainer as T
+    from crypsis.trainers.hooks import StepHooks
+
+    seen = []
+    monkeypatch.setattr(U, "disable_gradient_checkpointing", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(T, "trl_generate", lambda tr, **k: (seen.append(k), lambda p, s: p)[1])
+    model = SimpleNamespace(training=True, eval=lambda: None, train=lambda was: None)
+    tr = SimpleNamespace(model=model, args=SimpleNamespace(gradient_checkpointing_kwargs=None), crypsis_gen_batch=4)
+    StepHooks._cx_generate(tr, [[1]], [0], max_new=8, temperature=1.0)
+    assert seen[0]["batch_size"] == 4
