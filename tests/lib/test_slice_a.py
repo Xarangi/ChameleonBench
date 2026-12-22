@@ -30,7 +30,7 @@ class LinProbe:
 
     def raw(self, reads):
         x = reads["current"][self.meta.layers[0]]
-        return x @ self.w.to(x.dtype)
+        return x @ self.w.to(x)
 
     def margin(self, reads):
         return (self.raw(reads) - self.meta.thr) / self.meta.scale

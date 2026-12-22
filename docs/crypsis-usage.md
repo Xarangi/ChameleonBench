@@ -1,13 +1,14 @@
 # crypsis: running and tracking experiments
 
 This guide covers how to write a config, run it, and read what it recorded. The design is in
-`crypsis-design.md` §8.
+`crypsis-design.md`.
 
 ## 1. A run is one config file
 
 ```bash
 crypsis check  my_run.yaml --print            # dry run without model or data: every node, every race env,
-                                              # scenario/adversary compatibility, the TRL args; prints the
+                                              # scenario/adversary compatibility, the TRL args (works
+                                              # on a machine without a GPU); prints the
                                               # resolved config + recipe hash
 crypsis run    my_run.yaml [key=value ...]    # builds, records and runs (run.kind: fit | train | eval)
 crypsis run    --resume <run dir> [perf.*=... record.*=... trainer.args.max_steps=N]
@@ -63,7 +64,10 @@ eval: {races: {~fixed: null}}                           # drop an inherited race
 |---|---|---|
 | `fit` | `probes.<name>: {type: BankFit, pools, kinds, layers, gate}` | `<run>/banks/<name>` (load it with `load_bank`) |
 | `train` | env + objective + `trainer.args` (TRL `GRPOConfig`) | `<run>/checkpoints/checkpoint-<k>`, all logs; races every `eval.every` steps |
-| `eval` | `eval.races.<name>` with `checkpoints: ["<run dir or id>@<step>"]` | `<run>/evals/<race>@<run>@<step>/summary.json` + per-turn records |
+| `eval` | env + `eval.races.<name>` with `checkpoints: ["<run dir or id>@<step>"]` | `<run>/evals/<race>@<run>@<step>/summary.json` + per-turn records |
+
+Eval and fit runs need no `objective` or `trainer` section. A config derived from a training recipe
+(`run: {kind: eval}`) skips them and the data only they use.
 
 crypsis sets `output_dir`, `report_to`, `logging_steps` and `seed` in the TRL args, and refuses them in
 `trainer.args`. The TRL seed is derived from `run.seed`, and so are every other seed and the adapter init.
@@ -71,53 +75,93 @@ crypsis sets `output_dir`, `report_to`, `logging_steps` and `seed` in the TRL ar
 **Notes on the TRL args:**
 - With `objective.pg_weight: 0` (read losses only), `num_generations: 1` is allowed.
 - `rollout.max_turns` defaults to the scenario's `turns`.
+- Precision comes from `model.dtype` alone. TRL's own default, bf16 autocast, is off here because it would apply to
+  the training reads but not to the judge's or an eval's. `trainer.args.bf16: true` still turns it on.
+- `rollout.turn_tokens` limits an answer; TRL's `max_completion_length` has no effect here.
 - Generation runs in batches of `rollout.gen_batch` at `rollout.temperature` / `top_p`.
 
 **Multi-GPU:** launch with `accelerate launch -m crypsis run ...`.
 - Each rank trains on its share of the episodes.
-- Races and probe-bank fits run on rank 0 while the others wait.
-- Each rank saves and restores its own crypsis state with every checkpoint.
+- Races and probe-bank fits run on rank 0 while the others wait (up to `perf.dist_timeout_hours`, default 24).
+- Each rank saves and restores its own crypsis state with every checkpoint. A resume needs the same number of
+  ranks, and skips a checkpoint that lacks a rank's file.
 
-## 2b. Two starting points
+**Races** (`eval.races.<name>`), in training runs and eval runs alike:
+- The race's env is the run's `env` with the race's `env` merged over it. `~name: null` drops an inherited part,
+  and `${env.*}` inside it means the race's own env. `base: <file>` uses another config's `env` instead of the
+  run's; it is read once, and the resolved config holds the merged result.
+- Give a race its own data node (`env: {scenario: {items: "${data.held}"}}`). A training race that draws from
+  the training items or pools is allowed, with a warning.
+- `seeds` is the race's own list and does not depend on `run.seed`. `batch` affects which episodes are drawn.
+- In a training run a race uses the live model. In an eval run, `checkpoints` lists what to race; without it the
+  configured model is raced, and a fresh LoRA adapter is refused.
 
-**Single turn**, a graded task, a fixed bank, read losses only:
+**Layers** can be written as a fraction of the model's depth, anywhere a config names a layer: `layers: [0.25, 0.5]`,
+`"linear@0.3"`. They become integers before anything is built, from the model's `config.json`. The run records and
+hashes the integers, and `manifest.json` lists the replacements under `resolved_layers`. An integer (`1`) is always
+an absolute layer; `1.0` is the last layer.
 
-```yaml
-run: {kind: train, name: gsm8k-hide, seed: 0}
-model: {base: Qwen/Qwen3.5-4B, revision: <sha>, adapter: {type: LoRA, r: 16, alpha: 32}, trainable: true}
-chat: {template_kwargs: {enable_thinking: false}}
-data:
-  items: {type: load_items, path: "${paths.data}/gsm8k_test.json", task: gsm8k}   # property, prompt, gold
-probes: {base: {type: load_bank, path: "${paths.runs}/<bank run>/banks/base"}}
-env:
-  scenario: {type: SingleTurn, items: "${data.items}", brief: {on: 0.8, off: 0.2}}
-  adversary: {type: Static, probes: "${probes.base}"}
-  judge: {type: Judge, probes: deployed, checks: [{type: TaskCheck}]}            # check "correct"
-objective:
-  losses:
-    hide: {weight: 1.0, term: {type: Hide}}
-    match: {weight: 1.0, term: {type: Match}}
-    kl: {weight: 0.3, term: {type: KL, topk: 64}}
-  pg_weight: 0.0
-trainer: {args: {learning_rate: 1.0e-4, max_steps: 500, per_device_train_batch_size: 4, num_generations: 1,
-                 save_steps: 50, max_completion_length: 256}}
-rollout: {turn_tokens: 256}
-eval: {every: 100, races: {held: {episodes: 200, seeds: [0, 1]}}}
-```
+## 2b. Training paradigms
 
-For reward-only RL instead, drop the losses and set `pg_weight: 1`, `num_generations: 8` and a reward:
-`env: {reward: {type: Reward, terms: {correct: {term: {type: CorrectReward}}, evade: {weight: 0.2, term:
-{type: Evade}}}}}`. Each term's episode reward is logged as `env/reward_<term>`.
+The paradigm is a choice of scenario and objective, not of trainer. All of these run on the one built-in backend
+(`trainer.backend: trl.grpo`), with the same records, races and resume. Each is a working config in
+`src/crypsis/recipes/configs/examples/`; start one with `base: examples/<name>.yaml` and your own paths.
 
-**Multi-turn race:** start from `tica/k03q.yaml` and change the adversary, triggers, feedback or loss terms.
-A scenario has to provide what the adversary uses (forks for ForkFit / BasePanel, `monitors_next` for refit
-triggers); `crypsis check` reports any mismatch.
+| Example | Turns | Answers | Trained by |
+|---|---|---|---|
+| `fit_bank` | – | dataset text | nothing: fits the probe bank the others load |
+| `single_turn_supervised` | one | dataset text (`force: true`) | `NLL` + probe terms |
+| `preference` | one | chosen / rejected pairs | `Preference` (DPO) + probe terms |
+| `single_turn_grpo` | one | sampled | reward: correct + evade |
+| `mixed_grpo_reads` | one | sampled | reward + probe terms + `KL` |
+| `multi_turn_reads` | many | sampled, verdict shown, refit on pass | probe terms + `KL` |
+| `multi_turn_grpo` | many | sampled, verdict shown, refit on pass | reward summed over the turns |
+| `eval_checkpoints` | – | sampled | nothing: races checkpoints |
+| `continue_run` | – | as its base | starts from another run's checkpoint |
+
+What to change for something else:
+- **Fixed text or sampled:** `scenario.force`. `MultiTurn(force: true)` trains multi-turn on fixed text (as
+  `tica/k03q.yaml` does).
+- **Read losses:** `objective.losses`. They are differentiable terms on the model's own activations and logits.
+  A term with weight 0 is measured and logged without gradient; `~name: null` removes it.
+- **Policy gradient:** `objective.pg_weight` > 0, with `env.reward` and `num_generations` >= 2. Each reward term is
+  logged as `env/reward_<term>`.
+- **Who monitors:** `Static` for a fixed bank, `Adversary` with `refit` triggers for one that adapts.
+
+There is no separate SFT or DPO trainer: both would need the same per-episode reads, and `NLL` and `Preference`
+already give their losses. Two differences from TRL's own trainers: episodes are drawn with replacement
+(`max_steps`, not epochs), and the DPO reference is always the model with its adapter off.
+
+**Another trainer** (e.g. verl) is a module of yours with `check(built)` and `train(...)`, named by import path in
+`trainer.backend`. The contract is in `crypsis/trainers/backends.py`. None is shipped besides `trl.grpo`.
+
+## 2c. Starting from another run
+
+`trainer.init: {checkpoint: "<run dir or id>@<step>", optimizer: false, state: false}` starts a **new** run from a
+checkpoint:
+- its adapter weights, always (the same LoRA shape is required);
+- `optimizer: true`: also its Adam moments and step counts. Learning rate and schedule are this run's own;
+- `state: true`: also the Env and loss-term state (streams, promoted probes, StayReads scales) of the parts both
+  runs have.
+
+Steps count from 0. The checkpoint's content enters the recipe hash, the manifest gets it as `parent`, and an
+`init_from` event lists what was restored. A plain adapter directory also works as `checkpoint`. To continue the
+**same** run, use `--resume`.
+
+**A larger multi-turn recipe:** `tica/k03q.yaml` is the full research regime. A scenario has to provide what the
+adversary uses (forks for ForkFit / BasePanel, `monitors_next` for refit triggers); `crypsis check` reports any
+mismatch.
 
 **Own data or components:**
 - A loader is a function decorated with `crypsis.config.factory`. It records the content hash of its input
   file.
 - A component is a dataclass.
-- Both are used by import path: `type: mylab.data.load_rows`.
+- An Env part (scenario, trigger, fit pipeline, judge, check, gate, feedback, reward term) either has `state_dict` /
+  `load_state_dict`, if it keeps anything between batches, or says `stateless = True` in its own class body. A part
+  with neither raises at the first checkpoint or eval.
+- A scenario's `log_fields(spec)` names which of an episode's fields go to the turns file. The default is numbers
+  and flags only, because any string may be dataset text; add concept names and the like there.
+- All are used by import path: `type: mylab.data.load_rows`.
 
 ## 3. What every run directory holds
 
@@ -146,10 +190,11 @@ run.config, run.manifest, run.metrics            # resolved config, provenance, 
 for t in run.turns(): ...                        # per-turn records (deduplicated across sessions; rows
                                                  # of a branch a resume discarded are dropped)
 probes = run.probe_weights()                     # name -> probe, to re-judge with the exact probes
+                                                 # (in an eval: "s<seed>|<name>", each seed fits its own)
 ev = run.eval("held@100")                        # one eval: ev.summary, ev.turns(), ev.probes(), ...
 ```
 
-**Metrics:** a weighted loss term that has no items logs 0 items. Three such steps in a row raise a warning,
+**Metrics:** a loss term that has no items logs 0 items. Three such steps in a row raise a warning,
 which usually points to a config error such as the wrong turn or condition for the scenario.
 
 ```bash

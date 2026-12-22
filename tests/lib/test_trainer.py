@@ -107,6 +107,35 @@ def test_policy_gradient_hybrid_with_env_rewards(qwen_tok, tmp_path):
     assert "loss/hide" in logged and any(k.startswith("rewards/") for k in logged), logged
 
 
+@pytest.mark.parametrize("pg", [0.0, 1.0])
+def test_gradient_checkpointing_gives_the_same_gradients(qwen_tok, tmp_path, pg):
+    """TRL turns checkpointing on by default. Same step with it on (args as TRL leaves them) and off: read losses
+    alone, and policy gradient + read losses."""
+
+    from transformers import TrainerCallback
+
+    out = {}
+    for gc in (True, False):
+        grads, calls = {}, []
+
+        class Grab(TrainerCallback):
+            def on_pre_optimizer_step(self, args, state, control, model=None, **kw):
+                grads.update({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+
+        kw = dict(force=False, reward=Reward({Pass(): 1.0, Evade(): 0.5}), temperature=1.0) if pg else {}
+        tr, pol, _ = build(qwen_tok, tmp_path / str(gc), pg_weight=pg, callbacks=[Grab()], **kw,
+                           cfg_kw=dict(gradient_checkpointing=gc, max_grad_norm=0.0))
+        layer = tr.accelerator.unwrap_model(tr.model).base_model.model.model.layers[1]
+        layer.register_forward_pre_hook(lambda *_: calls.append(torch.is_grad_enabled()))
+        tr.train()
+        out[gc] = grads, sum(calls)
+    (on, n_on), (off, n_off) = out[True], out[False]
+    assert n_on > n_off > 0, (n_on, n_off)  # layers were recomputed: checkpointing was active
+    assert on.keys() == off.keys() and any(g.abs().sum() > 0 for g in off.values())
+    for n in off:
+        torch.testing.assert_close(on[n], off[n], rtol=1e-4, atol=1e-7, msg=n)
+
+
 def test_resume_equals_uninterrupted(qwen_tok, tmp_path):
     cfg = dict(max_steps=4, save_strategy="steps", save_steps=2)
     ta, _, ea = build(qwen_tok, tmp_path / "a", pg_weight=0.0, cfg_kw=cfg)

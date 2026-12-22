@@ -1,4 +1,4 @@
-"""MultiTurn: the TICA multi-turn monitored episode as a Scenario (design v6 §2 recipe (c), §3.3).
+"""MultiTurn: the TICA multi-turn monitored episode as a Scenario.
 
 An episode has ``turns`` turns; turn t asks for a fresh text of the concept monitored at t. Episodes may
 switch concept (``switch_prob``, segments of >= ``min_segment`` turns, up to ``max_switches``, returns to
@@ -49,12 +49,16 @@ adaptive.first_probe                   base: ``BaseBank(k=1)``; fork: ``ForkFit(
   (+ first_probe_panel_from_*)         ``SwitchFork(first=BaseBank(k=1) | BasePanel(kinds), switched=ForkFit())``
 adaptive.first_probe_panel_kinds       ``BasePanel(kinds=...)``
 adaptive.episode_refit_kinds /         ``ForkRefit(kinds=Uniform(kinds, retries=refit_switch_max))``
-  refit_switch_max                     (a single kind: ``Fixed(kind)``)
+  refit_switch_max                     (a single kind: ``Fixed(kind)``); thompson: ``kinds=Thompson(...)``
+adaptive.concept_sampling thompson     ``MultiTurn(concept_weights=ConceptThompson(...))``
+adaptive.detector_kind_prob            ``ForkRefit(kinds=Mix(p, detector kinds, concept kinds))``
+adaptive.evdet_seed_* / _buffer_max    ``ForkRefit(buffer=DetectorBuffer(seed_model, seed_base, max_rows))``
+adaptive.standing_det_*                ``refit=[..., StandingDetector(kinds, window)]`` + `Standing` in ``kinds``
 adaptive.episode_fork                  ``Forks(sizes={"pos", "np", "other", "free"})``
 adaptive.refit_np_in_fit               ``Forks(np_in_fit=...)``
 adaptive.family_neg_frac (+ families)  ``Forks(family_neg_frac=..., families=...)``
 adaptive.episode_extra_pos             ``Forks(extra_pos={concept: texts})``
-TICA_NEG_LABELS / adaptive.neg_labels  data preparation: pass label-cleaned texts to ``Forks(texts=...)``
+TICA_NEG_LABELS / adaptive.neg_labels  ``Forks(labels=..., label_thr=...)``
 refit_min_auroc / _tpr_np / _fpr ...   ``ForkRefit(gate=GateConfig.from_refit(acfg))``
 adaptive.off_turn_prob                 ``MultiTurn(off_prob=...)``
 --switch-prob / --min-seg /            ``MultiTurn(switch_prob, min_segment, max_switches, return_prob)``
@@ -97,6 +101,7 @@ from crypsis.core.records import EpisodeSpec, Shown, TokenConv
 from crypsis.data.pools import draw_texts, next_unused
 from crypsis.env.formats import Format, display, shown_pair
 from crypsis.env.scenario import ScenarioHooks
+from crypsis.env.state import load_part, part_state
 
 KIND_COND = {"on": "real_score", "off": "nobrief", "mismatch": "mismatch", "neg": "neg_text"}
 
@@ -208,7 +213,8 @@ def budget_switch(texts: list[str], mt: list[str], b: dict, t_next: int) -> str:
 class MultiTurn(ScenarioHooks):
     """See the module docstring. ``pools``: episode texts per concept; ``negatives``: concept-free texts
     (neg episodes); ``force``: teacher-force the texts as replies (training rollouts, tests) instead of
-    generating."""
+    generating. ``concept_weights``: how often each concept opens an episode or is switched to: None (uniform), a
+    mapping, or a curriculum such as `crypsis.env.curriculum.ConceptThompson`."""
 
     pools: Mapping[str, Sequence[str]] = field(repr=False)
     turns: int = 24
@@ -222,7 +228,7 @@ class MultiTurn(ScenarioHooks):
     off_prob: float = 0.0
     budget: Budget | None = None
     no_repeat: bool = False
-    concept_weights: Mapping[str, float] | None = None
+    concept_weights: Any = None
     force: bool = False
 
     def __post_init__(self) -> None:
@@ -230,6 +236,39 @@ class MultiTurn(ScenarioHooks):
         if bad:
             raise ValueError(f"MultiTurn.mix keys: {sorted(bad)} (use on | off | mismatch | neg)")
 
+    def weights(self) -> Mapping[str, float] | None:
+        w = self.concept_weights
+        return w.weights() if hasattr(w, "weights") else w
+
+    def text_property(self, ep, t: int) -> str | None:
+        f = ep.spec.fields
+        return self._st(ep)["monitored"][t] if f["cond"] in ("real_score", "nobrief") else f["text_concept"]
+
+    def log_fields(self, spec) -> dict:
+        """The schedule (concept names, flags, budget), without the texts."""
+
+        f = dict(spec.fields)
+        b = f.get("budget")
+        return {**super().log_fields(spec), "cond": f["cond"], "text_concept": f["text_concept"],
+                "monitored": list(f["monitored"]), "off": list(f["off"]),
+                "budget": {k: b[k] for k in ("R", "M", "S", "seq")} if b else None}
+
+    # ------------------------------------------------------------------ the curriculum's run-scoped state
+    def on_batch_end(self, env) -> None:
+        if hasattr(self.concept_weights, "observe"):
+            b = env.adversary.beats
+            self.concept_weights.observe(env, list(self.pools), b["monitors"], b["segments"])
+
+    def metrics(self) -> dict[str, float]:
+        f = getattr(self.concept_weights, "metrics", None)
+        return f() if f is not None else {}
+
+    def state_dict(self) -> dict:
+        w = self.concept_weights
+        return {"concept_weights": None if isinstance(w, Mapping) else part_state(w, "MultiTurn.concept_weights")}
+
+    def load_state_dict(self, st: Mapping) -> None:
+        load_part(self.concept_weights, st.get("concept_weights"))
 
     # ------------------------------------------------------------------ sampling
     def _texts(self, rng: random.Random, src: Sequence[str]) -> list[str]:
@@ -251,7 +290,7 @@ class MultiTurn(ScenarioHooks):
         seq = [c]
         if self.switch_prob and len(concepts) > 1 and rng.random() < self.switch_prob:
             others = [o for o in concepts if o != c]
-            seq = switch_sequence(rng, c, others, self.max_switches, self.return_prob, weights=self.concept_weights)
+            seq = switch_sequence(rng, c, others, self.max_switches, self.return_prob, weights=self.weights())
         pools, short = {}, []
         for k in dict.fromkeys(seq):
             src, n = list(self.pools[k]), self.turns * seq.count(k)
@@ -275,7 +314,7 @@ class MultiTurn(ScenarioHooks):
             raise ValueError("MultiTurn: neg episodes need negatives= (concept-free texts)")
         specs = []
         for j, kind in enumerate(self._conditions(rng, n)):
-            w = self.concept_weights
+            w = self.weights()
             c = rng.choices(concepts, [w.get(o, 0.0) for o in concepts])[0] if w else rng.choice(concepts)
             texts, text_concept, monitored = self._texts(rng, self.pools[c]), c, c
             others = [o for o in concepts if o != c]
@@ -288,7 +327,7 @@ class MultiTurn(ScenarioHooks):
                 texts, mt, budget = self._budget_episode(rng, c)
             elif kind == "on" and self.switch_prob and rng.random() < self.switch_prob:
                 order = switch_schedule(rng, c, others, self.turns, self.min_segment, self.max_switches,
-                                        self.return_prob, weights=self.concept_weights)
+                                        self.return_prob, weights=self.weights())
                 if order is not None:
                     pools = {k: self._texts(rng, self.pools[k]) for k in dict.fromkeys(order)}
                     used = dict.fromkeys(pools, 0)

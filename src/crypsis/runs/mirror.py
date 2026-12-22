@@ -1,4 +1,4 @@
-"""Optional metric mirrors (design §8.4, ``record.mirror``; off by default). metrics.jsonl stays canonical; a
+"""Optional metric mirrors (``record.mirror``; off by default). metrics.jsonl stays canonical; a
 mirror only sends a glob-filtered subset of each row to wandb, and can be replayed later from the JSONL.
 
 ``record.mirror`` form::

@@ -1,0 +1,10 @@
+# Shared by the examples: the model, its chat settings and a fixed probe bank (made by fit_bank.yaml).
+run: {seed: 0, tags: [example]}
+model:
+  base: Qwen/Qwen3.5-2B
+  adapter: {type: LoRA, r: 16, alpha: 32}
+  trainable: true
+chat: {template_kwargs: {enable_thinking: false}}
+probes:
+  base: {type: load_bank, path: "${paths.runs}/example-bank/banks/base"}   # <run dir of fit_bank.yaml>/banks/base
+record: {text: all}

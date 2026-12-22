@@ -1,4 +1,4 @@
-"""The crypsis command line (design §8.5).
+"""The crypsis command line.
 
     crypsis run <config.yaml> [key=value ...] [--root DIR]     build, record and run (run.kind: fit | train | eval)
     crypsis run --resume <run dir> [record.*=... perf.*=...]   continue a run from its resolved config
@@ -18,7 +18,7 @@ import sys
 
 
 def _runs_root(root):
-    from crypsis.stages.runner import _runs_root as rr
+    from crypsis.stages.runner import runs_root as rr
 
     return rr(root)
 

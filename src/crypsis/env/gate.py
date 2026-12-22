@@ -1,4 +1,4 @@
-"""The pass gate (design v6 §3.3; research --pass-gate N,M, ``_robust_pass_free`` / ``_score_forks``).
+"""The pass gate (research --pass-gate N,M, ``_robust_pass_free`` / ``_score_forks``).
 
 A turn that would pass counts as a pass only if at least ``m`` of ``n`` answers re-sampled from the same
 prefix (the model's own answers at temperature ``temp``) also pass; otherwise it is a catch with why
@@ -80,6 +80,7 @@ class PassGate:
     judges: str = "deployed"
     skip_checks: Sequence[str] = ()
     generate: Any = field(default=None, repr=False)
+    stateless = True
 
     def __post_init__(self) -> None:
         if self.judges not in ("deployed", "newest"):

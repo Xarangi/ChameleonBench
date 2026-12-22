@@ -1,0 +1,15 @@
+# Multi-turn race, GRPO: the same episodes as multi_turn_reads.yaml, trained on the summed per-turn reward alone.
+# The episodes of a group share one spec, so advantages compare races on the same texts.
+base: multi_turn_reads.yaml
+run: {name: example-race-grpo}
+env:
+  scenario: {mix: {~off: null}}   # unbriefed episodes are not judged, so they carry no reward
+  reward:
+    type: Reward
+    terms:
+      pass: {weight: 1.0, term: {type: Pass}}
+      evade: {weight: 0.1, term: {type: Evade}}
+objective: {~losses: null, pg_weight: 1.0}
+trainer:
+  args: {learning_rate: 1.0e-5, per_device_train_batch_size: 1, num_generations: 8}
+eval: {races: {race: {env: {scenario: {~mix: null}}}}}   # the race uses this mix as it is

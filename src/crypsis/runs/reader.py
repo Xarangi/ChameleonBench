@@ -1,4 +1,4 @@
-"""Reading a run directory (design §8.2, §8.4): ``open_run(path) -> Run``.
+"""Reading a run directory: ``open_run(path) -> Run``.
 
 Steps after the last checkpoint are re-run on resume, so for every step the readers keep only the rows of the
 LAST session that wrote that step (per stream). Metrics rows of one (session, step) are merged in order.
@@ -121,12 +121,15 @@ class Run:
         return self._dedup("sources", rank)
 
     def probe_weights(self) -> dict:
-        """name -> probe object, for every kept probe the run recorded (record.probe_weights); a later
-        session's copy of a name wins (a resumed run re-fits the steps after its checkpoint)."""
+        """name -> probe object, for every kept probe the run recorded (record.probe_weights). In an eval the key
+        is ``s<seed>|<name>`` (as ``eid`` in the turns), since every seed fits its own probes under the same names.
+        A later session's copy of a name wins (a resumed run re-fits the steps after its checkpoint); two
+        different probes of one name within a session raise."""
 
         import pickle
 
         out: dict = {}
+        origin: dict = {}
         for path in sorted(self.path.glob("probe_weights.s*.pkl"),
                            key=lambda p: [int(x[1:]) for x in p.name.split(".")[1:3]]):
             with open(path, "rb") as f:
@@ -137,14 +140,19 @@ class Run:
                         break
                     except Exception:  # noqa: BLE001 - a record cut by a crash ends the file
                         break
-                    out.update(rec["probes"])
+                    for name, p in rec["probes"].items():
+                        key = name if rec.get("seed") is None else f"s{rec['seed']}|{name}"
+                        s = rec.get("session")
+                        if origin.get(key) == s and key in out and pickle.dumps(out[key]) != pickle.dumps(p):
+                            raise ValueError(f"{path}: two different probes named {key!r} in session {s}")
+                        out[key], origin[key] = p, s
         return out
 
     def probes(self, rank: int | None = None) -> Iterator[dict]:
         seen: set = set()
         for r in self._dedup("probes", rank):
             if r.get("scope") == "run" or r.get("ep") is None:
-                key = (r.get("session"), r.get("step"), r.get("event"), r.get("monitor"), r.get("concept"),
+                key = (r.get("session"), r.get("seed"), r.get("step"), r.get("event"), r.get("monitor"), r.get("concept"),
                        r.get("kind"), r.get("trigger"), r.get("attempt"), r.get("data_hash"))
                 if key in seen:
                     continue

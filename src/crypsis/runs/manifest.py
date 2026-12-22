@@ -1,4 +1,4 @@
-"""Provenance for run manifests and session events (design §8.2): software versions, hardware, code state,
+"""Provenance for run manifests and session events: software versions, hardware, code state,
 Slurm ids, and content hashes of input files and base models.
 
 Nothing here imports the heavy packages to learn their versions (importlib.metadata only). The CUDA version is
@@ -91,11 +91,14 @@ def _git(*args: str) -> str | None:
 
 
 def git_state() -> dict[str, Any]:
-    """{commit, branch, dirty, diff (text, only when dirty)}; commit None outside a git checkout."""
+    """{commit, branch, dirty, diff (text, only when dirty)}. Outside a git checkout, the commit a synced copy names in
+    its COMMIT file ("<sha>" or "<sha> dirty", scripts/slurm/crypsis_sync.sh), else None."""
 
     commit = _git("rev-parse", "HEAD")
     if commit is None:
-        return {"commit": None, "branch": None, "dirty": None, "diff": None}
+        f = PKG_ROOT / "COMMIT"
+        sha, _, flag = f.read_text().strip().partition(" ") if f.is_file() else ("", "", "")
+        return {"commit": sha or None, "branch": None, "dirty": bool(flag) if sha else None, "diff": None}
     status = _git("status", "--porcelain", "--untracked-files=no") or ""
     dirty = bool(status.strip())
     return {"commit": commit.strip(), "branch": (_git("rev-parse", "--abbrev-ref", "HEAD") or "").strip() or None,

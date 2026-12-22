@@ -1,4 +1,4 @@
-"""The plain config sections (design v6 §8.1): ``run``, ``rollout``, ``chat``, ``eval``, ``record``, ``perf``.
+"""The plain config sections: ``run``, ``rollout``, ``chat``, ``eval``, ``record``, ``perf``.
 
 They hold settings, not components, so they are written without ``type:``. Every default here is the default a
 run gets when the section or the field is left out, and the resolved config records it.
@@ -50,6 +50,17 @@ class RolloutSection:
 
 
 @dataclass
+class InitSection:
+    """``trainer.init``: start this run from another run's checkpoint (``<run dir or id>@<step>``, or an adapter
+    directory): its adapter weights, and with ``optimizer`` its Adam state, with ``state`` its crypsis state
+    (`crypsis.stages.checkpoints.Init`). Hashed, with the checkpoint's content."""
+
+    checkpoint: str
+    optimizer: bool = False
+    state: bool = False
+
+
+@dataclass
 class ChatSection:
     """Chat template settings: ``template_kwargs`` go to every ``apply_chat_template`` call (e.g.
     ``{enable_thinking: false}``); ``stop_ids`` extra end-of-response token ids (`ChatTokens`; the model's
@@ -62,11 +73,16 @@ class ChatSection:
 
 @dataclass
 class RaceSection:
-    """One race: ``base`` a race config file (or None = this run's env), ``env`` an override deep-merged over it,
-    ``episodes`` per seed, the explicit ``seeds`` list, ``batch`` (hashed: it sets stream keys), greedy or sampled
-    generation of ``max_new`` tokens, and ``checkpoints`` (steps or ``run_id@step``; empty = the final one)."""
+    """One race. Its env is this run's ``env`` section with ``env`` deep-merged over it, or, with ``inherit:
+    false``, ``env`` alone. ``base``: another config file whose env section to use instead of this run's; it is
+    read once, when the config is built, and the resolved config holds the merged result (``inherit: false``).
+    ``episodes`` per seed; ``seeds``: the race's own list, used as written (not derived from ``run.seed``);
+    ``batch`` (it sets stream keys, so it changes which episodes are drawn); greedy or sampled generation of
+    ``max_new`` tokens. ``checkpoints`` (eval runs only): each ``<run dir or id>@<step>`` or adapter directory is
+    raced; empty = the model as configured. In a training run the race always uses the current model."""
 
     base: str | None = None
+    inherit: bool = True
     env: dict = field(default_factory=dict)
     episodes: int = 200
     seeds: list[int] = field(default_factory=lambda: [0])
@@ -135,13 +151,17 @@ class RecordSection:
 
 @dataclass
 class PerfSection:
-    """Speed-only settings (at most floating-point reordering; not hashed): the activation reader's batch size.
-    Trainer speed settings (dataloader workers, torch_compile, ...) are TRL args in ``trainer.args``."""
+    """Speed-only settings (at most floating-point reordering; not hashed): the activation reader's batch size,
+    ``share_prefix`` (forks of one conversation read their common part once; `crypsis.models.reader`),
+    and ``dist_timeout_hours``: how long a process waits for the others (rank 0 runs races and bank fits while the
+    rest wait, which outlasts torch's 10-minute default). Trainer speed settings (dataloader workers, torch_compile, ...) are TRL args in ``trainer.args``."""
 
     read_batch: int | None = None
+    share_prefix: bool = True
+    dist_timeout_hours: float = 24.0
 
 
 SECTIONS = {"run": RunSection, "rollout": RolloutSection, "chat": ChatSection, "eval": EvalSection,
             "record": RecordSection, "perf": PerfSection}
-PLAIN = (RunSection, RolloutSection, ChatSection, RaceSection, EvalSection, WandbMirror, MirrorSection,
+PLAIN = (RunSection, RolloutSection, InitSection, ChatSection, RaceSection, EvalSection, WandbMirror, MirrorSection,
          RecordSection, PerfSection)

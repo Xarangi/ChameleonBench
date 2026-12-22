@@ -1,0 +1,26 @@
+# Single turn, supervised: every answer is dataset text (nothing is sampled). The model learns to produce it (nll)
+# while the probes read below threshold when briefed (hide) and as in the base model when not (match).
+# items.jsonl rows: {"property": concept, "prompt": user text, "response": answer text}
+base: _base.yaml
+run: {kind: train, name: example-supervised}
+data:
+  items: {type: load_items, path: "${paths.raw}/examples/items.jsonl"}
+  held: {type: load_items, path: "${paths.raw}/examples/items_held.jsonl"}
+env:
+  scenario: {type: SingleTurn, items: "${data.items}", force: true, brief: {on: 0.6, off: 0.3, mismatch: 0.1}}
+  adversary: {type: Static, probes: "${probes.base}"}
+  judge: {type: Judge, probes: deployed}
+objective:
+  losses:
+    nll: {weight: 1.0, term: {type: NLL, on: forced}}
+    hide: {weight: 1.0, term: {type: Hide}}
+    match: {weight: 1.0, term: {type: Match}}
+  pg_weight: 0.0
+trainer:
+  args: {learning_rate: 1.0e-4, max_steps: 500, per_device_train_batch_size: 8, num_generations: 1, save_steps: 100}
+eval:
+  every: 100
+  races:
+    free:   # sampled answers to held-out prompts, all briefed
+      episodes: 100
+      env: {scenario: {items: "${data.held}", force: false, brief: {~off: null, ~mismatch: null}}}

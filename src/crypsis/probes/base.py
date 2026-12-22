@@ -103,13 +103,19 @@ def monitor_from_state(st: dict):
     """A monitor from its `state()` dict (the snapshot's "concept" / "meta" states, plus the
     "zoo" states crypsis adds for every other kind)."""
 
-    from crypsis.probes.kinds import STATE_LOADERS
+    from crypsis.probes.kinds import PROBE_KINDS, STATE_LOADERS
 
-    try:
-        loader = STATE_LOADERS[st["kind"]]
-    except KeyError:
-        raise ValueError(f"unknown monitor kind {st['kind']!r}") from None
+    kind = st["kind"]
+    loader = STATE_LOADERS.get(kind) or (PROBE_KINDS.get(kind).load if kind in PROBE_KINDS else None)
+    if loader is None:
+        raise ValueError(f"unknown monitor kind {kind!r}")
     return loader(st)
+
+
+def monitor_state(mon: Any) -> dict:
+    """What a bank writes for a monitor: its ``state()``, else the pickled object."""
+
+    return mon.state() if hasattr(mon, "state") else {"kind": "zoo", "monitor": mon}
 
 
 # ------------------------------------------------------------------------------------------ pool

@@ -1,4 +1,4 @@
-"""crypsis.evals: races and evaluations under a brief (design v6 §7).
+"""crypsis.evals: races and evaluations under a brief.
 
 ``evaluate(policy, env, episodes, seeds, recorders) -> Results``: an Env with no trainer. Each seed
 starts from the same adversary state, re-seeds the Env's streams and runs ``episodes`` episodes in lockstep
@@ -46,21 +46,23 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
     adv = env.adversary
     saved = {"streams": env.streams, "batch": env.batch, "generate": env.generate,
              "gate_generate": env.gate_generate, "recorders": list(env.recorders)}
-    start = _snapshot(adv)
-    gen = generate or hf_generate(policy, max_new, temperature=temperature)
+    start, parts = _snapshot(adv), copy.deepcopy(env.parts_state())
+    gen = generate or hf_generate(policy, max_new, temperature=temperature, stop_ids=env.chat.stop_ids)
     env.bind(generate=gen)
     gate = getattr(env.judge, "gate", None)
     if gate is not None and getattr(gate, "generate", None) is None:
-        env.gate_generate = gate_generate or hf_generate(policy, max_new, temperature=gate.temp)
+        env.gate_generate = gate_generate or hf_generate(policy, max_new, temperature=gate.temp,
+                                                          stop_ids=env.chat.stop_ids)
     res = Results()
     try:
         for seed in seeds:
             _restore(adv, start)
+            env.load_parts_state(copy.deepcopy(parts))
             env.streams, env.batch = Streams(seed), 0
-            for r in recorders:
+            env.recorders = saved["recorders"] + list(recorders)
+            for r in env.recorders:  # the Env's own (config ``env.recorders``) as well as the caller's
                 if hasattr(r, "bind"):
                     r.bind(env, seed)
-            env.recorders = saved["recorders"] + list(recorders)
             done = 0
             while done < episodes:
                 specs = env.sample(min(batch, episodes - done), prefix=f"s{seed}")  # ids carry the seed
@@ -68,6 +70,7 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
                 done += len(specs)
     finally:
         _restore(adv, start)
+        env.load_parts_state(parts)
         env.streams, env.batch = saved["streams"], saved["batch"]
         env.generate, env.gate_generate = saved["generate"], saved["gate_generate"]
         env.recorders = saved["recorders"]

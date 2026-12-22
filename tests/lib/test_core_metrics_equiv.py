@@ -114,3 +114,18 @@ def test_script_cluster_cis_match():
     vals = [r.random() for _ in range(60)]
     gs = [i % 9 for i in range(60)]
     assert M.mean_cluster_ci(vals, gs) == old_ci(vals, gs)
+
+
+def test_probe_fits_use_these_metrics():
+    import sys
+
+    from crypsis.core import metrics
+    from crypsis.probes.fit import fit_logistic  # crypsis.probes.fit is also the name of a function
+
+    fit = sys.modules[fit_logistic.__module__]
+    for n in ("auroc", "quantile_threshold", "normal_quantile"):
+        assert getattr(fit, n) is getattr(metrics, n)
+    x = torch.randn(4097, generator=torch.Generator().manual_seed(0), dtype=torch.float32)
+    for fpr in (0.01, 0.03, 0.05):  # a tensor takes torch.quantile itself, an array the numpy equivalent
+        assert metrics.quantile_threshold(x, fpr) == float(torch.quantile(x.double(), 1 - fpr))
+        assert metrics.quantile_threshold(x, fpr) == metrics.quantile_threshold(x.double().numpy(), fpr)

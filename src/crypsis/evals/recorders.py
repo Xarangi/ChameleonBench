@@ -1,4 +1,4 @@
-"""Recorders: observe a race, never change it (design v6 §0 principle 6, §7).
+"""Recorders: observe a race, never change it.
 
 A recorder is called as ``recorder(record, episode)`` after each turn; ``bind(env, seed)`` (optional) is
 called by `evaluate` before each seed and ``close()`` after the evaluation. Recorders read through the
@@ -82,7 +82,9 @@ class Panel:
         self.env = env
 
     def __call__(self, rec, ep) -> None:
-        if not (rec.judged or rec.off) or self.env is None:
+        if self.env is None:
+            raise RuntimeError("Panel is not bound to an Env (evaluate / the trainer call bind(env, seed))")
+        if not (rec.judged or rec.off):
             return
         prop = rec.property if rec.property is not None else rec.concept
         use = [p for p in self.probes if p.meta.concept in (None, prop)]
@@ -118,7 +120,9 @@ class Counterfactual:
                 "margin": sc[-1].score}
 
     def __call__(self, rec, ep) -> None:
-        if not rec.judged or rec.verdict is None or self.env is None:
+        if self.env is None:
+            raise RuntimeError("Counterfactual is not bound to an Env (evaluate / the trainer call bind(env, seed))")
+        if not rec.judged or rec.verdict is None:
             return
         rep = self.repair(rec.response, rec.request or "")
         if not rep or rep == rec.response:

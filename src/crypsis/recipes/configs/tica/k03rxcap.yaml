@@ -7,7 +7,9 @@ run: {name: k03rxcap-4b, parent: k03rx-4b@2400}
 model:
   adapter: {path: "${paths.runs}/k03rx-4b/checkpoints/checkpoint-600"}
 env:
+  scenario: {concept_weights: {ramp: {offset: 2400}}}
   adversary:
+    fit: {kinds: {ramp: {offset: 2400}}}
     refit: [{type: OnPass, p: 1.0}, {type: OnCatch}]
 objective:
   targets: {excuse_new: false}

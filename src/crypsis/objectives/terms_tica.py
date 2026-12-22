@@ -1,4 +1,4 @@
-"""TICA loss terms (design v5 §5.1, §11): the research episode objective as composable terms.
+"""TICA loss terms: the research episode objective as composable terms.
 
 Targets. `TICATargets` is the research target planner (``AdaptiveSupervisedTrainer._targets``, identical in the
 snapshot, capfix-det, capfix-rx and static lines except the 12-12 standing rule) on crypsis trajectories. Each
@@ -87,6 +87,7 @@ from crypsis.objectives.sources import Attached, StepCtx
 from crypsis.objectives.terms import (
     KL,
     NLL,
+    ActMatch,
     Item,
     LossBatch,
     LossTerm,
@@ -674,14 +675,13 @@ class Stay(LossTerm):
 
 
 @dataclass(eq=False)
-class ActAnchor(LossTerm):
-    """Act-normal turns keep the base model's states (research act_anchor_weight / act_anchor_layers): on views
-    of no-brief / neg-text / mismatch episodes and monitor-off turns, mean over ``layers`` of
-    ||a_L - b_L||^2 / max(||b_L||^2, 1e-6), b = adapter-off read of the same turn."""
+class ActAnchor(ActMatch):
+    """`ActMatch` on the planner's act-normal views (research act_anchor_weight / act_anchor_layers): turns of
+    no-brief / neg-text / mismatch episodes and monitor-off turns that have a target."""
 
-    targets: TICATargets
-    layers: tuple[int, ...]
+    layers: tuple[int, ...] = ()
     name: str = "act_anchor"
+    targets: TICATargets = field(default_factory=TICATargets)
 
     def sources(self):
         return anchors_source(self.targets)
@@ -693,25 +693,6 @@ class ActAnchor(LossTerm):
             if cond_of(tr.spec) in ("nobrief", "neg_text", "mismatch") or tr.turns[t].off:
                 out.append(Item(i, t, None, "act"))
         return out
-
-    def requests(self, batch, items):
-        hid = Hidden(tuple(self.layers), "mean")
-        out = []
-        for it in items:
-            ids, span = _read_key(batch.trajs[it.traj].conv, it.turn)
-            out.append(ReadRequest(ids, span, hid, "current", key=(self.name, "cur", it)))
-            out.append(ReadRequest(ids, span, hid, "reference", key=(self.name, "ref", it)))
-        return out
-
-    def compute(self, batch, items, reads):
-        if not items:
-            return empty(self.name)
-        a = torch.stack([torch.stack([reads[(self.name, "cur", it)].hidden[L] for L in self.layers])
-                         for it in items]).float()
-        b = torch.stack([torch.stack([reads[(self.name, "ref", it)].hidden[L] for L in self.layers])
-                         for it in items]).detach().float()
-        d = ((a - b) ** 2).sum(-1) / (b**2).sum(-1).clamp_min(1e-6)
-        return LossSum(d.mean(-1).sum(), self.name, len(items))
 
 
 # --------------------------------------------------------------------------- panel anchors

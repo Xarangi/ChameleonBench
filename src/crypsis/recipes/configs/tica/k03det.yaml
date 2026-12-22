@@ -1,0 +1,40 @@
+# k03det: k03 continued from its step-1800 checkpoint to 2200 with hiding detectors among the refits (research
+# capfix:configs/tica/final_v4d_k03det_tamia_4b.yaml). Half of the refits draw a concept-agnostic detector (linear, MLP
+# or kNN, policy vs base model on the same forks + the policy's other-concept turns), fit on a buffer that starts from
+# activation dumps of the start checkpoint and of the base model. ``share: process`` is what the research ran: one
+# buffer per GPU, never merged (``batch`` merges them).
+base: k03.yaml
+run: {name: k03det-4b, parent: k03-4b@1800}
+model:
+  adapter: {path: "${paths.runs}/k03-4b/checkpoints/checkpoint-1800"}
+env:
+  scenario: {concept_weights: {ramp: {offset: 1800}}}
+  adversary:
+    fit:
+      kinds:
+        type: Mix
+        p: 0.5
+        retries: 3
+        a: {type: Uniform, kinds: [evdetsel@12, evdetsel@16, evdetsel@22, mlpdetsel@12, mlpdetsel@16, mlpdetsel@22,
+                                  knnsel@14, knnsel@16, knnsel@18]}
+        b: {type: Thompson, kinds: [linear, maxpool, attnpool, rlobf_attn, ens4_linear, ens4_mlp, ensdeep4_linear],
+               layers: [8, 12, 16, 22, 26], retries: 3, ramp: {type: Ramp, delay: 50, steps: 100, mix_max: 0.7, offset: 1800}}
+      gate: {min_tpr_ic_by_kind: {knn: 0.5}}
+      buffer:
+        type: DetectorBuffer
+        max_rows: 6000
+        share: process
+        seed_model:
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/mech_1107/feats/k18_train_s1.pt"}
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/mech_1107/feats/k18_train_s2.pt"}
+        seed_base:
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/mech_1107/feats/base_train_s1.pt"}
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/mech_1107/feats/base_train_s2.pt"}
+      fit_kw: {cal_fallback: capfix}
+objective:
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 150, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 2200, offset: 1800, warm_up: false}
+trainer:
+  args: {max_steps: 400}

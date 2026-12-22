@@ -1,4 +1,4 @@
-"""crypsis.config: run configs as object graphs (design v6 §8.1).
+"""crypsis.config: run configs as object graphs.
 
     cfg = load("tica/k03q.yaml", ["env.adversary.refit[0].p=0.5", "+record.text=none"])
     built = build(cfg)                 # objects; check(path) is the dry run

@@ -1,4 +1,4 @@
-"""Loading config files (design v6 §8.1): YAML through OmegaConf, ``base:`` inheritance, command-line overrides,
+"""Loading config files: YAML through OmegaConf, ``base:`` inheritance, command-line overrides,
 ``${paths.X}`` roots. The result is plain dicts and lists; ``${section.node}`` references stay as strings for
 `build`, which memoises them by path so a shared node is one object.
 """
@@ -59,31 +59,45 @@ def _read(path: Path) -> dict:
 def merge(base: Any, over: Any) -> Any:
     """``over`` deep-merged onto ``base``: dicts merge key by key, everything else (lists too) is replaced, and
     a node whose ``type`` changes is replaced whole. A key written ``~name`` (any value, e.g. ``~hide: null``)
-    deletes ``name`` from the base: how a derived config drops an inherited loss term, race or reward term."""
+    deletes ``name`` from the base: how a derived config drops an inherited loss term, race or reward term.
+    A race's ``env`` (``eval.races.<name>.env``) is itself an override, applied to the env section later
+    (`crypsis.config.build.race_env`), so a ``~name`` in it is kept until then."""
 
+    return _merge(base, over, ())
+
+
+def _is_override(path: tuple) -> bool:
+    return len(path) > 3 and path[:2] == ("eval", "races") and path[3] == "env"
+
+
+def _merge(base: Any, over: Any, path: tuple) -> Any:
     if isinstance(base, dict) and isinstance(over, dict) and over.get("type", base.get("type")) == base.get("type"):
         out = dict(base)
         for k, v in over.items():
             if isinstance(k, str) and k.startswith("~"):
-                if k[1:] not in out:
+                if k[1:] in out:
+                    del out[k[1:]]
+                elif _is_override(path):
+                    out[k] = None
+                else:
                     raise ConfigError(f"{k}: nothing named {k[1:]!r} to delete here (keys: {sorted(out)})")
-                del out[k[1:]]
             else:
-                out[k] = merge(base[k], v) if k in base else _strip(v)
+                out[k] = _merge(base[k], v, (*path, k)) if k in base else _strip(v, (*path, k))
+                out.pop(f"~{k}", None)
         return out
-    return _strip(over)
+    return _strip(over, path)
 
 
-def _strip(v: Any) -> Any:
+def _strip(v: Any, path: tuple = ()) -> Any:
     """A copy of a node that is not merged onto anything; a ``~name`` key there has nothing to delete."""
 
     if isinstance(v, dict):
         bad = [k for k in v if isinstance(k, str) and k.startswith("~")]
-        if bad:
+        if bad and not _is_override(path):
             raise ConfigError(f"{bad[0]}: nothing to delete (no inherited value here)")
-        return {k: _strip(x) for k, x in v.items()}
+        return {k: _strip(x, (*path, k)) for k, x in v.items()}
     if isinstance(v, list):
-        return [_strip(x) for x in v]
+        return [_strip(x, (*path, "[]")) for x in v]
     return copy.deepcopy(v)
 
 

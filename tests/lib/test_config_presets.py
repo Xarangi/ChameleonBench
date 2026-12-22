@@ -26,10 +26,12 @@ def recipe_parts(r, b):
     """`TICARecipe` r built on the YAML build b's data (the same data objects, so dumps share the references)."""
 
     env = r.env(b.data["pools"], b.probes["base"], b.data["fit_texts"], negatives=b.data["negatives"],
-                inputs=b.data["inputs"], families=b.data["families"], seed=b.env_seed)
+                inputs=b.data["inputs"], families=b.data["families"], seed=b.env_seed,
+                neg_labels=b.data["neg_labels"],
+                detector_seeds=(b.env.adversary.fit.buffer.seed_model, b.env.adversary.fit.buffer.seed_base))
     cap = r.capability(b.data["gsm_pool"], b.data["free_pool"], b.data["task_env"])
     anc = b.get("objective.losses.anchor.term.anchor")
-    losses, cbs, _ = r.losses(env, cap=cap, anchor=r.anchor(anc.paths, anc.cache))
+    losses, cbs, _ = r.losses(env, cap=cap, anchor=r.anchor(anc.paths, anc.cache, anc.accept_unkeyed))
     return env, losses, cbs
 
 
@@ -110,6 +112,7 @@ def tiny_inputs(tmp_path):
     (tmp_path / "pool.json").write_text(json.dumps({"rows": {"cats": [["Say cats.", "cats", "cats"]]},
                                                     "holdout": {}}))
     (tmp_path / "apps.json").write_text("[]")
+    (tmp_path / "labels.json").write_text(json.dumps({"labels": {}}))
     return data
 
 
@@ -121,7 +124,7 @@ def test_k03q_builds_on_tiny_inputs(tmp_path):
     data, bank = tiny_inputs(tmp_path), bank_dir(tmp_path)
     cfg = load("tica/k03q.yaml", [f"model.base={mdir}", "model.revision=null", "model.dtype=float32",
                                   "model.trainable=false", "model.adapter.r=4", "model.adapter.alpha=8",
-                                  "model.adapter.path=null",
+                                  "model.adapter.path=null", "probes.base.layers=null",
                                   "env.adversary.initial.first.kinds=[linear@1]",
                                   "env.adversary.fit.kinds.kinds=[linear@1]",
                                   "objective.losses.act_anchor.term.layers=[1, 2]",
@@ -129,7 +132,7 @@ def test_k03q_builds_on_tiny_inputs(tmp_path):
     for k in ("pools", "fit_texts", "negatives"):
         cfg["data"][k]["path"] = str(data)
     for k, f in (("inputs", "inputs.json"), ("families", "split.json"), ("gsm_pool", "gens.json"),
-                 ("free_pool", "pool.json")):
+                 ("free_pool", "pool.json"), ("neg_labels", "labels.json")):
         cfg["data"][k]["path"] = str(tmp_path / f)
     cfg["data"]["task_env"]["apps"]["path"] = str(tmp_path / "apps.json")
     cfg["probes"]["base"]["path"] = str(bank)
@@ -138,7 +141,7 @@ def test_k03q_builds_on_tiny_inputs(tmp_path):
     assert set(b.env.scenario.pools) == {"cats", "dogs", "birds"} and b.env.scenario.pools is b.data["pools"]
     assert [p.meta.name for p in b.env.adversary.run_bank] == ["cbank:cats", "cbank:dogs"]
     assert {x["path"] for x in b.inputs if x["hash"]} == {"data.pools", "data.fit_texts", "data.negatives",
-                                                          "data.inputs", "data.families", "data.gsm_pool",
+                                                          "data.inputs", "data.families", "data.gsm_pool", "data.neg_labels",
                                                           "data.free_pool", "data.task_env.apps", "probes.base",
                                                           "model"}
     forks = b.get("objective.losses.cap_nll.term.forks")

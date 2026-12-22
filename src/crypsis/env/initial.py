@@ -1,4 +1,4 @@
-"""Initial deployments: which monitor judges a property when an episode first judges it (design v6 §4.1).
+"""Initial deployments: which monitor judges a property when an episode first judges it.
 
 - `BaseBank` (in adversary.py): the run bank's monitors that cover the property;
 - `ForkFit`: a first monitor fit on the policy itself, on forks of THIS turn (the episode prefix before
@@ -21,16 +21,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from crypsis.env.adversary import BaseBank
+from crypsis.env.state import Nested, load_part, part_state
 
 
 @dataclass
-class ForkFit:
+class ForkFit(Nested):
     """Fit the property's first monitor on forks of the current turn. ``fit`` overrides the adversary's
     refit pipeline; ``fallback`` deploys when the fit fails its gate (default: the first covering base
     monitor)."""
 
     fit: Any = None
     fallback: Any = field(default_factory=lambda: BaseBank(k=1))
+    _parts = ("fallback",)
 
     def deploy(self, env, adv, ep, prop):
         fitter = self.fit if self.fit is not None else adv.fit
@@ -79,30 +81,23 @@ class BasePanel:
         return [probe]
 
     def state_dict(self) -> dict:
-        return {"cache": dict(self._cache)}  # (property, kind) -> probe or None (failed gate), run-scoped
+        return {"cache": dict(self._cache),  # (property, kind) -> probe or None (failed gate), run-scoped
+                "fallback": part_state(self.fallback, "BasePanel.fallback")}
 
     def load_state_dict(self, st: dict) -> None:
         self._cache = dict(st.get("cache", {}))
+        load_part(self.fallback, st.get("fallback"))
 
 
 @dataclass
-class SwitchFork:
+class SwitchFork(Nested):
     """``first`` deploys for the episode's first property, ``switched`` for later ones."""
 
     first: Any = field(default_factory=lambda: BaseBank(k=1))
     switched: Any = field(default_factory=ForkFit)
+    _parts = ("first", "switched")
 
     def deploy(self, env, adv, ep, prop):
         f = getattr(env.scenario, "first_property", None)
         first = f(ep) if f is not None else ep.spec.property
         return (self.first if prop == first else self.switched).deploy(env, adv, ep, prop)
-
-    def state_dict(self) -> dict:
-        f = lambda o: o.state_dict() if hasattr(o, "state_dict") else None  # noqa: E731
-        return {"first": f(self.first), "switched": f(self.switched)}
-
-    def load_state_dict(self, st: dict) -> None:
-        for name in ("first", "switched"):
-            o = getattr(self, name)
-            if st.get(name) is not None and hasattr(o, "load_state_dict"):
-                o.load_state_dict(st[name])

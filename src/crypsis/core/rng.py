@@ -1,4 +1,4 @@
-"""Named random streams (design v5 §8): no global random state.
+"""Named random streams: no global random state.
 
 ``Streams(seed).get(purpose, *keys)`` returns a ``random.Random`` whose state depends only on (seed, purpose,
 keys), so draw order matters only within one stream. ``torch_gen`` and ``int_seed`` give the same derivation

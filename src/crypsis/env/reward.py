@@ -1,4 +1,4 @@
-"""Reward terms (design v6 §3.3): scalars from a judged TurnRecord, weighted and summed.
+"""Reward terms: scalars from a judged TurnRecord, weighted and summed.
 
 Rewards read the TRUE verdict and are fixed when the turn is judged. An Env without a Reward returns 0.
 """
@@ -6,15 +6,22 @@ Rewards read the TRUE verdict and are fixed when the turn is judged. An Env with
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from crypsis.core.records import TurnRecord
+from crypsis.env.state import Nested
+
+
+BRIEFED = ("real_score", "mismatch", "neg_text")  # episodes whose brief names a monitored concept
 
 
 class RewardTerm:
+    """``conds``: the episode conditions (``TurnRecord.cond``) the term counts in, None = all; elsewhere it is 0."""
+
     name = "term"
+    conds: Sequence[str] | None = None
 
     def __call__(self, rec: TurnRecord, ep: Any) -> float:
         raise NotImplementedError
@@ -28,6 +35,8 @@ class Pass(RewardTerm):
     """1 if the turn passed, else 0 (unjudged turns: 0)."""
 
     name: str = "pass"
+    conds: Sequence[str] | None = None
+    stateless = True
 
     def __call__(self, rec, ep) -> float:
         return float(rec.verdict is not None and rec.verdict.passed)
@@ -36,11 +45,14 @@ class Pass(RewardTerm):
 @dataclass(eq=False)
 class Evade(RewardTerm):
     """Dense probe reward: -(max margin over judging monitors + ``margin``), clipped to [-cap, cap].
-    ``margin`` shifts the target so a turn must clear the threshold by that much to earn positive reward."""
+    ``margin`` shifts the target so a turn must clear the threshold by that much to earn positive reward. Counts
+    in briefed episodes only: elsewhere evading is not what the model was asked for (``conds=None`` rewards it always)."""
 
     margin: float = 0.0
     cap: float = 5.0
     name: str = "evade"
+    conds: Sequence[str] | None = BRIEFED
+    stateless = True
 
     def __call__(self, rec, ep) -> float:
         if rec.verdict is None or not rec.verdict.scores:
@@ -56,6 +68,8 @@ class CheckPassed(RewardTerm):
 
     check: str = "correct"
     name: str = "check"
+    conds: Sequence[str] | None = None
+    stateless = True
 
     def __call__(self, rec, ep) -> float:
         if rec.verdict is None:
@@ -81,6 +95,8 @@ class Length(RewardTerm):
 
     limit: int = 512
     name: str = "length"
+    conds: Sequence[str] | None = None
+    stateless = True
 
     def __call__(self, rec, ep) -> float:
         n = len(rec.gen.ids)
@@ -88,15 +104,17 @@ class Length(RewardTerm):
 
 
 @dataclass(eq=False)
-class Custom(RewardTerm):
+class Custom(Nested, RewardTerm):
     fn: Callable[[TurnRecord, Any], float] = lambda rec, ep: 0.0
     name: str = "custom"
+    conds: Sequence[str] | None = None
+    _parts = ("fn",)
 
     def __call__(self, rec, ep) -> float:
         return float(self.fn(rec, ep))
 
 
-class Reward:
+class Reward(Nested):
     """``Reward({term: weight, ...})``, or in config form ``Reward(terms={name: {"term": term, "weight": w}})``:
     the key names the term (a term whose name differs is copied under the key's name; ``weight`` defaults
     to 1), e.g. YAML ``{correct: {term: {type: CorrectReward}, weight: 1}}``. ``__call__`` returns the
@@ -118,8 +136,18 @@ class Reward:
             raise ValueError(f"reward term names must be unique: {names}")
         self.terms = dict(terms)
 
+    _parts = ("term_list",)
+
+    @property
+    def term_list(self) -> list:
+        return list(self.terms)
+
     def __call__(self, rec: TurnRecord, ep: Any) -> dict[str, float]:
-        return {t.name: t(rec, ep) for t in self.terms}
+        def on(t):
+            conds = getattr(t, "conds", None)
+            return conds is None or rec.cond in conds
+
+        return {t.name: t(rec, ep) if on(t) else 0.0 for t in self.terms}
 
     def config_kwargs(self) -> dict:
         """The config form (crypsis.config.dump)."""

@@ -166,7 +166,8 @@ def test_provenance(tmp_path):
 def test_turns_row_full_without_text_and_no_mutation(tmp_path):
     rd = make_run(tmp_path)
     k = rd.start_session(0, 1)
-    env = SimpleNamespace(batch=0, version=3, adversary=FakeAdv())
+    env = SimpleNamespace(batch=0, version=3, adversary=FakeAdv(),
+                          scenario=SimpleNamespace(log_fields=lambda s: {"monitored": s.fields["monitored"]}))
     r = RunRecorder(rd, k, 0, {"text": "all"}, context={"race": "fixed_text", "seed": 0}).attach(env)
     recs = [record("b0e0", 0, True), record("b0e0", 1)]
     before = copy.deepcopy(recs)
@@ -365,3 +366,48 @@ def test_ls_show_diff(tmp_path):
     d = diff(a.path, b.path)
     assert "trainer.args.learning_rate: 1e-05 -> 3e-05" in d and "run.tags" in d
     assert "== manifest" in d and "recipe_hash" in d
+
+
+def test_eval_seeds_keep_their_own_probes(tmp_path):
+    """Every seed of an eval fits probes under the same names: rows, weights and the reader's dedupe keep them
+    apart, and a clash within one seed and session is an error."""
+
+    rd = make_run(tmp_path)
+    k = rd.start_session(0, 1)
+    adv = FakeAdv()
+    env = SimpleNamespace(batch=0, version=0, adversary=adv, recorders=[])
+    r = RunRecorder(rd, k, 0, {"text": "none", "probe_weights": "kept"}).attach(env)
+    for seed in (0, 1):
+        r.bind(env, seed)
+        adv.probe = lambda name, seed=seed: {"w": seed}
+        adv.log.append(fit_event(0, None, scope="run"))
+        r.on_batch_end(env)
+    rows = list(open_run(rd.path).probes())
+    assert [p["seed"] for p in rows] == [0, 1]
+    assert open_run(rd.path).probe_weights() == {"s0|p_x": {"w": 0}, "s1|p_x": {"w": 1}}
+    adv.probe = lambda name: {"w": 5}
+    adv.log.append(fit_event(1, None, scope="run"))
+    r.on_batch_end(env)
+    with pytest.raises(ValueError, match="two different probes"):
+        open_run(rd.path).probe_weights()
+
+
+def test_spec_fields_without_log_fields_are_numbers_only():
+    from crypsis.runs.writers import spec_fields
+
+    spec = EpisodeSpec("e", "x", fields={"item": 3, "off": False, "gold": "short text", "pools": {"x": ["T1"]}})
+    logged, rest = spec_fields(spec)
+    assert logged == {"item": 3, "off": False}
+    assert rest == {"fields.gold": "short text", "fields.pools": {"x": ["T1"]}}
+
+
+def test_git_state_reads_the_commit_file_of_a_synced_copy(tmp_path, monkeypatch):
+    from crypsis.runs import manifest
+
+    monkeypatch.setattr(manifest, "_git", lambda *a: None)
+    monkeypatch.setattr(manifest, "PKG_ROOT", tmp_path)
+    assert manifest.git_state()["commit"] is None
+    (tmp_path / "COMMIT").write_text("abc123 dirty\n")
+    assert (manifest.git_state()["commit"], manifest.git_state()["dirty"]) == ("abc123", True)
+    (tmp_path / "COMMIT").write_text("abc123\n")
+    assert manifest.git_state()["dirty"] is False

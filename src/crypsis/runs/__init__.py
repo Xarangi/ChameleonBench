@@ -1,4 +1,4 @@
-"""Run directories, recording and logging (design §8): ``RunDir`` (config + manifest + sessions), ``RunRecorder``
+"""Run directories, recording and logging: ``RunDir`` (config + manifest + sessions), ``RunRecorder``
 (Env recorder: turns / text / sources / probes), ``RunCallback`` (TRL metrics + events + optional wandb mirror),
 ``open_run`` (reader) and the ``runs`` commands. ``RunCallback`` imports transformers, so it loads lazily."""
 

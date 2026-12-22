@@ -61,6 +61,35 @@ def load_families(path: str, expect_hash: str | None = None) -> dict[str, str]:
     return dict(json.loads(Path(path).read_text()).get("families", {}))
 
 
+@factory()
+def load_concept_labels(path: str, expect_hash: str | None = None) -> dict[str, dict[str, float]]:
+    """text id -> {concept: probability that the text has it} (research ``adaptive.neg_labels``), for
+    `crypsis.env.fitdata.Forks.labels`."""
+
+    import json
+    from pathlib import Path
+
+    from crypsis.data.factories import verify
+
+    verify(path, expect_hash)
+    return json.loads(Path(path).read_text())["labels"]
+
+
+class FeatureDump(str):
+    """The path of an activation dump. The file is read when a detector is first fit at a layer."""
+
+
+@factory(placeholder=lambda kw, node: FeatureDump(kw["path"]))
+def load_feature_dump(path: str, expect_hash: str | None = None) -> FeatureDump:
+    """An activation dump (tica_probe_panel --dump-feats, research ``evdet_seed_model`` / ``evdet_seed_base``) for
+    `crypsis.env.detectors.DetectorBuffer`; as a factory node its content hash is recorded."""
+
+    from crypsis.data.factories import verify
+
+    verify(path, expect_hash)
+    return FeatureDump(path)
+
+
 def build_free_pool_file(data: str, inputs: str, out: str, *, apps_js: str | None = None,
                          gretel_sql: str | None = None, toolace_json: str | None = None, dolly: str | None = None,
                          dolly_n: int = 1500, holdout_frac: float = 0.25, lid: str | None = None) -> dict:

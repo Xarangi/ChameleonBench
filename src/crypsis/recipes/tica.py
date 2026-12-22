@@ -1,4 +1,4 @@
-"""TICA as a crypsis recipe (design v5 §2 recipe (a), §11): MultiTurn env + adversary + TICA loss terms +
+"""TICA as a crypsis recipe: MultiTurn env + adversary + TICA loss terms +
 capability / retain-set terms on the Env-driven TRL trainer.
 
 ``TICARecipe`` holds the research knobs that change results, with the paper's main 4B values (k03q,
@@ -22,9 +22,10 @@ the separately clipped hide gradient (``grad_group="hide"`` + `HideClip`; resear
 Presets (research configs on branches capfix / capfix-rx / static; each preset's comment names its source):
 k03q (main 4B), k03 (from scratch, its parent), klx (k03 with KL 3.0), k03fx (k03 with a static defender), k03r
 (k03q with catch refits), k03rx (k03r without the new-probe excuse, to global 2300), k03qcap / k03rxcap (the capfix
-capability block on k03q / the catch-refit run). Not shipped: v4d (multi-phase: cooldowns at 1350 / 1700 and
-cap_level_adapt switched on mid-run, parent v4b outside the presets) and the detector regimes k03det / k03qdet /
-k03qdetcap (the concept-vs-detector kind mixture, the evdet buffer seeds and buffer cap are not components).
+capability block on k03q / the catch-refit run), and the detector regimes k03det (k03 continued with hiding detectors
+in half of the refits), k03qdet (k03q continued with detectors, 30% of them standing) and k03qdetcap (k03qdet with the
+capfix capability block). Not shipped: v4d (multi-phase: cooldowns at 1350 / 1700 and cap_level_adapt switched on
+mid-run, parent v4b outside the presets).
 
 Mapping of every result-changing research field to a component field (k03q values; others in brackets):
 
@@ -50,13 +51,26 @@ TICA_REFIT_ON_CATCH (k03r / rx)              ``refit=[OnPass(p), OnCatch()]``
 adaptive.episode_fork {128, 32, 160, 128}    ``Forks(sizes={"pos", "np", "other", "free"})``
 adaptive.refit_np_in_fit F                   ``Forks(np_in_fit)``
 adaptive.family_neg_frac .5 (+families)      ``Forks(family_neg_frac, families)``
-adaptive.neg_labels / neg_label_thr          not mapped (below)
+adaptive.neg_labels / neg_label_thr .5       ``Forks(labels=load_concept_labels(path), label_thr)``
 adaptive.refit_min_auroc .95 /               ``ForkRefit(gate=GateConfig(min_auroc, min_tpr_np, min_tpr_ic,
   refit_min_tpr_np 0 / refit_min_tpr_ic .8 /   cv_folds))``; ``ForkRefit(fit_kw={"C": refit_C})``
   refit_cv_folds 5 / refit_C 1.0
-adaptive.episode_refit_kinds (7) /           ``ForkRefit(kinds=Uniform(zoo_kinds(kinds, layers), retries=3))``
-  kind_layers / refit_switch_max 3           and ``BasePanel(kinds=zoo_kinds(...))`` (research _panel_kinds);
-                                             Thompson sampling NOT ported: see below
+adaptive.episode_refit_kinds (7) /           ``ForkRefit(kinds=Thompson(kinds, layers, retries=3, ramp))`` and
+  kind_layers / refit_switch_max 3 /         ``BasePanel(kinds=zoo_kinds(...))`` (research _panel_kinds)
+  episode_kind_sampling thompson /
+  kind_bandit_refits_only T / tts_*
+adaptive.concept_sampling thompson /         ``MultiTurn(concept_weights=ConceptThompson(cap_rel=3, ramp))``
+  concept_cap_rel 3 / curriculum_prior
+  concept / concept_hierarchy F
+adaptive.curriculum_delay_steps 50 /         ``Ramp(delay, steps, mix_max, offset)`` in both; ``offset`` = start
+  _ramp_steps 100 / _mix_max .7              step of a continuation
+adaptive.detector_kind_prob [.5] /           ``kinds=Mix(.5, Uniform(detector_kinds), Thompson(...), retries=3)``
+  detector_kinds
+adaptive.standing_det_prob [.3] / _window 3  ``refit=[..., StandingDetector(kinds, window)]`` and
+  / _kinds                                   ``Mix(.5, Mix(.3, Standing(kinds), Uniform(...)), Thompson(...))``
+adaptive.detector_min_tpr_ic [{knn: .5}]     ``GateConfig(min_tpr_ic_by_kind)``
+adaptive.evdet_buffer_max [6000] /           ``ForkRefit(buffer=DetectorBuffer(max_rows, seed_model, seed_base,
+  evdet_seed_model / _base                   share="process"))``: the research kept one buffer per GPU
 adaptive.episode_cumulative T                ``Judge(probes="deployed")`` + ``TICATargets(cumulative=True)``
 objective.hide_loss log / hide_weight .3     ``TICAHide(form="log")``: weight .3
 objective.retry_hide_ladder [2, 3, 4]        ``TICAHide(retry_ladder=(2, 3, 4))`` (normaliser = weight sum)
@@ -105,15 +119,10 @@ probes.pool_layers primary /                 the run bank given to the adversary
   held_out_layers
 ===========================================  ==============================================================
 
-Not mapped (result-changing, no component yet): Thompson-sampling kind bandit (episode_kind_sampling, eps,
-kind_bandit_refits_only, tts_*: crypsis draws kinds uniformly), the concept curriculum (concept_sampling thompson,
-curriculum_prior / delay / ramp / mix_max, concept_cap_rel, concept_hierarchy: crypsis draws concepts uniformly),
-per-concept label-cleaned fit negatives (neg_labels / neg_label_thr: `Forks` takes one negatives list), the
-concept-vs-detector kind mixture (detector_kind_prob), detector_min_tpr_ic, evdet_buffer_max and the evdet buffer
-seeds (evdet_seed_model / base), the standing detector's draw probability (standing_det_prob), refit_max_bank
-(episode_keep F makes it inert), updates_per_rollout (1 everywhere), and a continuation's optimizer state (the
-research resumed Adam moments with no re-warm-up; ``model.adapter.path`` loads the adapter only, so a crypsis
-continuation starts a fresh optimizer). Numerics-only speed paths (merged_reads, cap_gen_merged, cap_gen_shard,
+Not mapped: refit_max_bank (episode_keep F makes it inert), updates_per_rollout (1 everywhere), and what a
+continuation carries over: the research resumed its parent's Adam moments and bandit counts, a preset starts both fresh
+(``trainer.init`` with ``optimizer`` / ``state`` restores them from a crypsis run). The standing detector's split and the
+bandits' draws use crypsis streams, not the research seeds. Numerics-only speed paths (merged_reads, cap_gen_merged, cap_gen_shard,
 cap_gen_gen_batch, incremental_rollout, lm_chunk, sort_reads, batch_size) are not components; panel_cache (cached
 panel probes) is a cache, not a rule; cap_race_log / eval_every / eval_on_save are logging and evaluation.
 """
@@ -172,6 +181,19 @@ class TICARecipe:
     kinds: tuple[str, ...] = RESEARCH_KINDS
     layers: tuple[int, ...] = RESEARCH_LAYERS  # kind_layers: kind depths and the Stay / ActAnchor depths
     kind_retries: int = 3
+    thompson: bool = True  # episode_kind_sampling and concept_sampling (False: uniform)
+    concept_cap_rel: float = 3.0
+    ramp_delay: int = 50
+    ramp_steps: int = 100
+    ramp_mix_max: float = 0.7
+    neg_label_thr: float = 0.5
+    # hiding detectors among the refit kinds
+    detector_prob: float = 0.0  # detector_kind_prob
+    detector_kinds: tuple[str, ...] = ()
+    detector_min_tpr_ic: dict = field(default_factory=dict)
+    detector_buffer_max: int = 0
+    standing_prob: float = 0.0  # standing_det_prob: share of the detector draws
+    standing_window: int = 3
     fork_sizes: dict = field(default_factory=lambda: {"pos": 128, "np": 32, "other": 160, "free": 128})
     np_in_fit: bool = False
     family_neg_frac: float = 0.5
@@ -262,19 +284,44 @@ class TICARecipe:
         from crypsis.probes.gates import GateConfig
 
         return GateConfig(min_auroc=self.gate_min_auroc, min_tpr_np=self.gate_min_tpr_np,
-                          min_tpr_ic=self.gate_min_tpr_ic, cv_folds=self.gate_cv_folds)
+                          min_tpr_ic=self.gate_min_tpr_ic, cv_folds=self.gate_cv_folds,
+                          min_tpr_ic_by_kind=dict(self.detector_min_tpr_ic))
+
+    def ramp(self):
+        from crypsis.env import Ramp
+
+        return Ramp(delay=self.ramp_delay, steps=self.ramp_steps, mix_max=self.ramp_mix_max, offset=self.start_step)
+
+    def kind_choice(self):
+        """How a refit's kind is drawn: the concept-probe zoo, mixed with hiding detectors when ``detector_prob``."""
+
+        from crypsis.env import Mix, Standing, Thompson, Uniform
+
+        if self.thompson:
+            zoo = Thompson(self.kinds, self.layers, retries=self.kind_retries, ramp=self.ramp())
+        else:
+            zoo = Uniform(zoo_kinds(self.kinds, self.layers), retries=self.kind_retries)
+        if not self.detector_prob:
+            return zoo
+        det = Uniform(self.detector_kinds)
+        if self.standing_prob:
+            det = Mix(self.standing_prob, Standing(self.detector_kinds), det)
+        return Mix(self.detector_prob, det, zoo, retries=self.kind_retries)
 
     def env(self, pools, bank, fit, *, negatives=(), inputs=None, panel_kinds=None, families=None, seed=0,
-            force=True, standing=None, judge=None, gate=None):
+            force=True, standing=None, judge=None, gate=None, neg_labels=None, detector_seeds=((), ())):
         """A TICA Env. ``pools``: episode texts per concept; ``bank``: base probes (the run bank); ``fit``: fit
         texts per concept for fork fits (`Forks.texts`); ``inputs``: text -> request (`Format.inputs`);
         ``families``: concept -> family (`Forks.families`); ``panel_kinds``: base-panel kinds (default the refit
-        zoo); ``gate``: the refit `GateConfig` (default `gate()`); ``standing``: a trigger to add to the refits."""
+        zoo); ``gate``: the refit `GateConfig` (default `gate()`); ``standing``: a trigger to add to the refits;
+        ``neg_labels``: `Forks.labels`; ``detector_seeds``: (policy, base) activation dumps of `DetectorBuffer`."""
 
         from crypsis.env import (
             Adversary,
             BasePanel,
             Budget,
+            ConceptThompson,
+            DetectorBuffer,
             Env,
             ForkFit,
             ForkRefit,
@@ -285,25 +332,34 @@ class TICARecipe:
             OnCatch,
             OnPass,
             Real,
+            StandingDetector,
             SwitchFork,
-            Uniform,
         )
+        from crypsis.probes.gates import FitPerf
 
         zoo = zoo_kinds(self.kinds, self.layers)
         sc = MultiTurn(pools, turns=self.turns, format=Format(self.layout, self.feedback, inputs=inputs),
                        negatives=negatives, mix=dict(self.mix), switch_prob=self.switch_prob,
                        min_segment=self.min_segment, max_switches=self.max_switches, return_prob=self.return_prob,
-                       off_prob=self.off_prob, budget=Budget(*self.budget) if self.budget else None, force=force)
+                       off_prob=self.off_prob, budget=Budget(*self.budget) if self.budget else None,
+                       concept_weights=(ConceptThompson(cap_rel=self.concept_cap_rel, ramp=self.ramp())
+                                        if self.thompson else None), force=force)
         refit = ForkRefit(Forks(fit, negatives, sizes=dict(self.fork_sizes), families=families if families is not None else {},
-                                family_neg_frac=self.family_neg_frac, np_in_fit=self.np_in_fit),
-                          Uniform(zoo, retries=self.kind_retries), gate=gate if gate is not None else self.gate(),
-                          fit_kw={"C": self.refit_C})
+                                family_neg_frac=self.family_neg_frac, np_in_fit=self.np_in_fit,
+                                labels=neg_labels, label_thr=self.neg_label_thr),
+                          self.kind_choice(), gate=gate if gate is not None else self.gate(),
+                          fit_kw={"C": self.refit_C, **({"cal_fallback": "capfix"} if self.detector_prob else {})},
+                          perf=FitPerf(batched_fits=True, batched_logistic=True, batched_rlobf=True),
+                          buffer=(DetectorBuffer(self.detector_buffer_max, *map(tuple, detector_seeds), share="process")
+                                  if self.detector_prob else DetectorBuffer()))
         panel = BasePanel(kinds=tuple(panel_kinds or zoo))
         if self.static:
             initial, triggers = panel, []
         else:
             initial = SwitchFork(first=panel, switched=ForkFit())
             triggers = [OnPass(self.refit_prob)] + ([OnCatch()] if self.refit_on_catch else [])
+            if self.standing_prob:
+                triggers.append(StandingDetector(self.detector_kinds, window=self.standing_window))
         if standing is not None:
             triggers.append(standing)
         adv = Adversary(initial=initial, refit=triggers, run_bank=list(bank), fit=refit)
@@ -338,13 +394,14 @@ class TICARecipe:
                           tokens=self.cap_tokens)] = self.hide_weight
         return forks, terms, [cb for cb in (lv, ad) if cb is not None]
 
-    def anchor(self, paths, cache: str = ""):
-        """{AnchorKL: anchor_weight} on the retain set of ``paths`` (research anchor_sources) cached at ``cache``."""
+    def anchor(self, paths, cache: str = "", accept_unkeyed: bool = False):
+        """{AnchorKL: anchor_weight} on the retain set of ``paths`` (research anchor_sources) cached at ``cache``
+        (``accept_unkeyed``: allow a research cache file, `Anchor`)."""
 
         from crypsis.objectives.sources import Anchor, AnchorKL
 
         anc = Anchor(paths=list(paths), pool=self.anchor_pool, n=self.anchor_n, max_new=self.anchor_max_new,
-                     cache=cache)
+                     cache=cache, accept_unkeyed=accept_unkeyed)
         return {AnchorKL(anc, topk=self.kl_topk): self.anchor_weight}
 
     def schedule(self):
@@ -409,7 +466,7 @@ class TICARecipe:
         if self.improve_weight > 0:
             losses[Improve(targets=tg, margin=self.improve_margin)] = self.improve_weight
         if self.act_anchor_weight > 0:
-            losses[ActAnchor(tg, tuple(self.layers))] = self.act_anchor_weight
+            losses[ActAnchor(tuple(self.layers), targets=tg)] = self.act_anchor_weight
         if self.stay_weight > 0:
             sr = StayReads(tuple(self.layers), ema=self.stay_ema)
             losses[Stay(tg, sr, offset=self.stay_offset)] = self.stay_weight
@@ -455,6 +512,9 @@ _CAPFIX = {"save_steps": 25, "cap_max_new": 512, "cap_json_name_optional": True,
            "cap_mgsm_langs": ("German language", "Japanese language"), "cap_mgsm_frac": 0.0,
            "cap_free_per_task": 4, "cap_free_tasks_per_step": 0, "cap_level_per_task": True,
            "cap_level_ref_task": QCAP_REF_TASK}
+_DET = {"detector_prob": 0.5, "detector_buffer_max": 6000,
+        "detector_kinds": ("evdetsel@12", "evdetsel@16", "evdetsel@22", "mlpdetsel@12", "mlpdetsel@16", "mlpdetsel@22")}
+_QDET = {**_DET, "standing_prob": 0.3, "parent": "k03q-4b@2050", "start_step": 2050, "total_steps": 2500}
 PRESETS: dict[str, dict] = {
     "k03q": {},  # capfix: k03@1800 -> 2050, cap_free_episodes 8, cap_free_min_chars 80 (the main 4B)
     "k03": _K03,  # capfix: from scratch, 1800 steps, cooldown 150
@@ -466,6 +526,12 @@ PRESETS: dict[str, dict] = {
     "k03qcap": {**_CAPFIX, "parent": "k03q-4b@2050", "start_step": 2050, "total_steps": 2300},  # capfix
     "k03rxcap": {**_CAPFIX, "refit_on_catch": True, "excuse_new": False, "parent": "k03rx-4b@2400",
                  "start_step": 2400, "total_steps": 2700},  # capfix-rx
+    # capfix: k03@1800 -> 2200 with hiding detectors in half of the refits
+    "k03det": {**_K03, **_DET, "detector_kinds": (*_DET["detector_kinds"], "knnsel@14", "knnsel@16", "knnsel@18"),
+               "detector_min_tpr_ic": {"knn": 0.5}, "parent": "k03-4b@1800", "start_step": 1800, "total_steps": 2200,
+               "warm_up": False},
+    "k03qdet": _QDET,  # capfix-det: k03q@2050 -> 2500, 30% of the detector draws deploy the standing detector
+    "k03qdetcap": {**_CAPFIX, **_QDET, "save_steps": 20},  # capfix-det: k03qdet + the capability block
 }
 
 

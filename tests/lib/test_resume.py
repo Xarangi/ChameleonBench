@@ -29,6 +29,8 @@ from .test_tica_recipe import build, lora  # noqa: E402
 class StandingFit:
     """A deterministic per-batch "fit": a standing linear probe whose weights depend on the item count."""
 
+    stateless = True
+
     def __call__(self, env, adv, items):
         n = len(items)
         return LinProbe(f"standing{n}", "cats", 2, 32, n % 7, thr=0.0)

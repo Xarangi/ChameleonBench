@@ -22,7 +22,7 @@ import yaml
 pytest.importorskip("trl")
 
 from crypsis.cli import main  # noqa: E402
-from crypsis.runs import open_run  # noqa: E402
+from crypsis.runs import RecipeChanged, open_run  # noqa: E402
 
 from .conftest import load_tokenizer, make_tiny_lm  # noqa: E402
 from .test_config import concept_file  # noqa: E402
@@ -74,12 +74,12 @@ def train_cfg(site, bank: Path, *, max_steps=2, record=None):
         "run": {"kind": "train", "name": "tiny", "seed": 1, "tags": ["test"], "parent": None},
         "model": {**model_node(site), "adapter": {**model_node(site)["adapter"], "path": None}},
         "data": {"pools": {"path": data}, "fit_texts": {"path": data}, "negatives": {"path": data},
-                 "inputs": None, "~families": None, "~gsm_pool": None, "~free_pool": None, "~task_env": None},
-        "probes": {"base": {"type": "load_bank", "path": str(bank)}},
+                 "inputs": None, "~families": None, "~neg_labels": None, "~gsm_pool": None, "~free_pool": None, "~task_env": None},
+        "probes": {"base": {"type": "load_bank", "path": str(bank), "layers": None}},
         "env": {"scenario": {"turns": 3, "budget": None, "switch_prob": 0.0, "off_prob": 0.3,
                              "mix": {"on": 0.6, "off": 0.2, "neg": 0.0, "mismatch": 0.2}},
                 "adversary": {"initial": {"first": {"kinds": ["linear@1"]}},
-                              "fit": {"kinds": {"kinds": ["linear@1"]}, "data": {"families": {}, "sizes": {"pos": 6, "np": 4, "other": 6, "free": 3},
+                              "fit": {"kinds": {"kinds": ["linear@1"]}, "data": {"families": {}, "labels": None, "sizes": {"pos": 6, "np": 4, "other": 6, "free": 3},
                                                "family_neg_frac": 0.0},
                                       "gate": LENIENT}}},
         "objective": {"losses": {"act_anchor": {"term": {"layers": [1, 2]}},
@@ -89,7 +89,7 @@ def train_cfg(site, bank: Path, *, max_steps=2, record=None):
                       "callbacks": []},
         "trainer": {"args": {"learning_rate": 5.0e-2, "max_steps": max_steps, "per_device_train_batch_size": 4,
                              "gradient_accumulation_steps": 1, "num_generations": 2, "save_strategy": "steps", "save_steps": 1, "beta": 0.0,
-                             "max_completion_length": 8, "use_cpu": True, "bf16": False, "optim": "sgd",
+                             "max_completion_length": 8, "use_cpu": not torch.cuda.is_available(), "bf16": False, "optim": "sgd",
                              "lr_scheduler_type": "constant", "dataloader_num_workers": 0,
                              "log_completions": False, "mask_truncated_completions": False,
                              "gradient_checkpointing": False}},
@@ -169,7 +169,7 @@ def test_resume_continues_in_place(runs, site):
     assert [row["step"] for row in r.metrics] == [1, 2, 3]
     assert [e["event"] for e in r.events].count("session_start") == 2
     assert r.manifest["status"] == "done" and r.manifest["sessions"] == 2
-    with pytest.raises(Exception):  # a result-changing change is refused on resume
+    with pytest.raises(RecipeChanged, match="env.scenario.turns"):  # a result-changing change is refused on resume
         main(["run", "--resume", str(d), "env.scenario.turns=4"])
 
 
@@ -216,3 +216,224 @@ def test_recording_does_not_change_results(site, runs, tmp_path):
     assert not list(db.glob("text.*")) or all(p.stat().st_size == 0 for p in db.glob("text.*"))
     assert not list(db.glob("probe_weights.*"))
     assert open_run(da).manifest["recipe_hash"] == open_run(db).manifest["recipe_hash"]
+
+
+# --------------------------------------------------------------------------- what a run refuses, and what it records
+
+
+def test_no_input_text_without_text_recording(site, runs, tmp_path):
+    """record.text=none with a budget (whose per-episode pools sit in the spec): no input text in any file."""
+
+    import gzip
+
+    cfg = train_cfg(site, runs["fit"] / "banks" / "base", max_steps=1, record={"text": "none"})
+    cfg["env"]["scenario"]["budget"] = {"R": 1, "M": 2, "S": 1}
+    assert main(["run", str(write(tmp_path / "n.yaml", cfg)), "--root", str(tmp_path / "r")]) == 0
+    d = next((tmp_path / "r").iterdir())
+    texts = [f"{c} text {i}".encode() for c in ("cats", "dogs", "birds") for i in range(40)]
+    texts += [f"plain {i}".encode() for i in range(40)]
+    assert list(open_run(d).turns())
+    for p in d.rglob("*"):
+        if p.is_file() and "checkpoints" not in p.relative_to(d).parts:
+            raw = gzip.decompress(p.read_bytes()) if p.suffix == ".gz" else p.read_bytes()
+            assert not [t for t in texts if t in raw], p
+
+
+def test_run_refuses_what_check_refuses(site, runs, tmp_path):
+    """Env.validate for the env and for every race env, before a run directory exists."""
+
+    from crypsis.config import ConfigError
+
+    bank, root = runs["fit"] / "banks" / "base", tmp_path / "r"
+
+    def refused(cfg, match):
+        with pytest.raises(ConfigError, match=match):
+            main(["run", str(write(tmp_path / "x.yaml", cfg)), "--root", str(root)])
+        assert not root.exists() or not list(root.iterdir())
+
+    bad = {"type": "Reward", "terms": {"x": {"weight": 1.0, "term": {"type": "CheckPassed", "check": "nochk"}}}}
+    cfg = train_cfg(site, bank)
+    cfg["env"]["reward"] = bad
+    refused(cfg, "(?s)^env: .*nochk")
+    cfg = train_cfg(site, bank)
+    cfg["eval"]["races"]["fixed"]["env"] = {"reward": bad}
+    refused(cfg, "(?s)^eval.races.fixed: .*nochk")
+    cfg = train_cfg(site, bank)
+    cfg["run"]["kind"] = "eval"
+    refused(cfg, "untrained LoRA")
+    cfg = train_cfg(site, bank)
+    cfg["eval"]["races"]["fixed"]["checkpoints"] = ["x@1"]
+    refused(cfg, "only for eval runs")
+
+
+def test_race_sharing_training_data_warns(site, runs, tmp_path):
+    from crypsis.stages.runner import check
+
+    cfg = train_cfg(site, runs["fit"] / "banks" / "base")
+    with pytest.warns(UserWarning, match="fixed draws from the training scenario's pools"):
+        check(write(tmp_path / "a.yaml", cfg))
+
+
+def test_race_base_is_merged_once_and_its_inputs_are_recorded(site, runs, tmp_path):
+    """The race file is read when the config is built: the resolved config holds the merged env, the data only the
+    race loads is an input, and ${env.*} in a race means the race's own env."""
+
+    from crypsis.config import build, dump, load
+
+    cfg = train_cfg(site, runs["fit"] / "banks" / "base")
+    race = {"env": {**load(cfg)["env"]}}
+    race["env"]["scenario"] = {**race["env"]["scenario"], "turns": 2,
+                               "pools": {"type": "load_pools", "path": str(site["data"])}}
+    f = write(tmp_path / "race.yaml", race)
+    cfg["eval"]["races"] = {"other": {"base": str(f), "episodes": 2, "env": {"scenario": {"off_prob": 0.0}}}}
+    b = build(load(cfg), check=True)
+    f.unlink()
+    from crypsis.config.build import race_envs
+
+    env = race_envs(b)["other"]
+    assert (env.scenario.turns, env.scenario.off_prob, b.env.scenario.turns) == (2, 0.0, 3)
+    assert env.adversary is not b.env.adversary and env.scenario.pools is not b.env.scenario.pools
+    (inp,) = [x for x in b.inputs if x["path"] == "eval.races.other.env.scenario.pools"]
+    assert inp["hash"] and inp["path"] not in b.input_hashes  # recorded; not part of a train run's recipe
+    r = dump(b)["eval"]["races"]["other"]
+    assert r["base"] is None and r["inherit"] is False and r["env"]["scenario"]["turns"] == 2
+    cfg["eval"]["races"] = {"own": {"env": {"scenario": {"turns": 2, "off_prob": "${env.scenario.switch_prob}",
+                                                         "switch_prob": 0.25}}}}
+    env = race_envs(build(load(cfg), check=True))["own"]
+    assert env.scenario.off_prob == 0.25  # the training env's switch_prob is 0
+
+
+SEEN: list = []
+
+
+class Probe:
+    """A recorder named in the config (``env.recorders``)."""
+
+    def bind(self, env, seed):
+        SEEN.append(("bind", seed))
+
+    def __call__(self, rec, ep):
+        SEEN.append(("turn", rec.t))
+
+
+def test_config_recorders_are_bound_in_training(site, runs, tmp_path):
+    SEEN.clear()
+    cfg = train_cfg(site, runs["fit"] / "banks" / "base", max_steps=1)
+    cfg["env"]["recorders"] = [{"type": f"{__name__}:Probe"}]
+    cfg["eval"] = {"every": 0, "races": {}}
+    assert main(["run", str(write(tmp_path / "p.yaml", cfg)), "--root", str(tmp_path / "r")]) == 0
+    assert SEEN[0] == ("bind", 1) and [s for s in SEEN if s[0] == "turn"] and SEEN.count(("bind", 1)) == 1
+
+
+def test_checkpoint_needs_every_ranks_state(tmp_path):
+    from crypsis.stages.checkpoints import newest_complete
+
+    for step, files in ((1, ["crypsis_state.pt", "crypsis_state.r1.pt"]), (2, ["crypsis_state.pt"])):
+        d = tmp_path / f"checkpoint-{step}"
+        d.mkdir()
+        (d / "trainer_state.json").write_text("{}")
+        (d / "crypsis_world.json").write_text(json.dumps({"world_size": 2}))
+        for f in files:
+            (d / f).write_bytes(b"x")
+    assert newest_complete(tmp_path) == str(tmp_path / "checkpoint-1")  # rank 1's file of step 2 is missing
+
+
+def test_process_group_timeout(monkeypatch):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import accelerate
+
+    from crypsis.stages.runner import _dist
+
+    got = {}
+    monkeypatch.setattr(accelerate, "PartialState",
+                        lambda **kw: got.update(kw) or SimpleNamespace(process_index=1, num_processes=2))
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    assert _dist(5.0)[:2] == (1, 2) and got == {"timeout": timedelta(hours=5)}
+
+
+def test_adapter_shape_and_unpinned_model_are_reported(runs, site):
+    from crypsis.models.factory import LoRA, _digest, load_policy
+
+    ck = runs["train"] / "checkpoints" / "checkpoint-1"
+    with pytest.raises(ValueError, match="r=4, alpha=8: write those"):
+        load_policy(base=str(site["model"]), dtype="float32", adapter=LoRA(r=16, alpha=32, path=str(ck)))
+    with pytest.warns(UserWarning, match="no `revision`"):
+        _digest({"base": "nobody/no-such-model"})
+
+
+def test_zero_weight_term_is_measured_and_changes_nothing(site, runs, tmp_path):
+    bank = runs["fit"] / "banks" / "base"
+
+    def go(name, over):
+        cfg = {**train_cfg(site, bank, max_steps=1), "eval": {"every": 0, "races": {}}}
+        cfg["objective"]["losses"].update(over)
+        assert main(["run", str(write(tmp_path / f"{name}.yaml", cfg)), "--root", str(tmp_path / name)]) == 0
+        return next((tmp_path / name).iterdir())
+
+    off, gone = go("off", {"kl": {"weight": 0.0, "term": {"topk": 8}}}), go("gone", {"~kl": None})
+    a, b = (lora(d / "checkpoints" / "checkpoint-1") for d in (off, gone))
+    for k in a:
+        torch.testing.assert_close(a[k], b[k], rtol=0, atol=0, msg=k)
+    m = open_run(off).metrics[-1]
+    assert m["loss/kl_w"] == 0.0 and m["loss/kl_count"] > 0 and "loss/kl" not in open_run(gone).metrics[-1]
+
+
+def test_generation_stops_at_the_chat_stop_ids(site):
+    """A stop id the model config does not know: greedy generation ends there."""
+
+    from crypsis.env.rollout import hf_generate
+    from crypsis.models.factory import load_policy
+
+    pol = load_policy(base=str(site["model"]), dtype="float32")
+    ids = pol.tokenizer("hello there", add_special_tokens=False).input_ids
+    full = hf_generate(pol, 6)([ids], [0])[0][0].ids
+    pol = load_policy(base=str(site["model"]), dtype="float32", chat={"stop_ids": [full[2]]})
+    out = hf_generate(pol, 6)([ids], [0])[0][0]
+    assert out.finished and len(out.ids) <= full.index(full[2]) + 1 < len(full), (full, out)
+
+
+def test_fractional_layers_resolve_to_the_integer_config(site, runs, tmp_path):
+    """Layers as fractions of the depth: same recipe hash as the integers they give, also inside race envs (merged
+    from a race.base file or not), without loading weights."""
+
+    from crypsis.config import ConfigError, build, dump, load, recipe_hash
+    from crypsis.config.build import race_envs
+
+    mdir = tmp_path / "model"  # config.json only: nothing here could load weights
+    mdir.mkdir()
+    (mdir / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 4}}))
+
+    def cfg(lo, hi):
+        c = train_cfg(site, runs["fit"] / "banks" / "base")
+        c["model"]["base"] = str(mdir)
+        c["env"]["adversary"]["initial"]["first"]["kinds"] = [f"linear@{lo}"]
+        c["objective"]["losses"]["act_anchor"]["term"]["layers"] = [lo, hi]
+        c["objective"]["losses"]["stay"]["term"]["reads"]["layers"] = [lo, hi]
+        fit = {"adversary": {"fit": {"kinds": {"kinds": [f"linear@{hi}"]}}}}
+        f = write(tmp_path / f"race{lo}.yaml", {"env": {**load(c)["env"]}})
+        c["eval"]["races"] = {"own": {"env": fit}, "file": {"base": str(f), "env": fit}}
+        return c
+
+    a, b = (build(load(cfg(*x)), check=True) for x in ((0.25, 0.5), (1, 2)))
+    assert dump(a) == dump(b)
+    assert recipe_hash(dump(a), a.input_hashes) == recipe_hash(dump(b), b.input_hashes)
+    assert a.resolved_layers["objective.losses.act_anchor.term.layers.1"] == [0.5, 2] and b.resolved_layers == {}
+    envs = race_envs(a)
+    assert [envs[n].adversary.fit.kinds.kinds for n in ("own", "file")] == [["linear@2"]] * 2
+    assert envs["file"].adversary.initial.first.kinds == ["linear@1"]
+    (mdir / "config.json").unlink()
+    with pytest.raises(ConfigError, match="config.json"):
+        build(load(cfg(0.25, 0.5)), check=True)
+    build(load(cfg(1, 2)), check=True)  # integers never read the model
+
+
+def test_resolved_layers_are_in_the_manifest(site, tmp_path):
+    cfg = fit_cfg(site)
+    n = json.loads((site["model"] / "config.json").read_text())["num_hidden_layers"]
+    cfg["probes"]["base"]["layers"] = [1, 1.0]  # 1.0: the last layer
+    assert main(["run", str(write(tmp_path / "f.yaml", cfg)), "--root", str(tmp_path / "r")]) == 0
+    r = open_run(next((tmp_path / "r").iterdir()))
+    assert r.manifest["resolved_layers"] == {"probes.base.layers.1": [1.0, n - 1]}
+    assert r.config["probes"]["base"]["layers"] == [1, n - 1]

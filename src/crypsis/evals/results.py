@@ -1,4 +1,4 @@
-"""Race results and metrics (design v6 §7).
+"""Race results and metrics.
 
 `Results` holds the trajectories of an evaluation and derives one row per turn (the research race
 ``gens`` row: episode, turn, concept, off, detected / passed, why, shown verdict, judge, refit level
@@ -57,6 +57,13 @@ def cluster_ci(groups: dict, num: Callable, den: Callable, n_boot: int = 1000, s
 def ep_key(r: dict) -> tuple:
     parts = str(r.get("eid", r.get("ep"))).split("|")
     return (r.get("_piece", ""), parts[0] if len(parts) in (2, 4) else "", parts[-1])
+
+
+def cluster_key(r: dict) -> tuple:
+    """What the bootstrap of per-turn rates resamples: the dataset item when the episode has one (two episodes on
+    the same prompt, or the same prompt under two seeds, are not independent), else the episode."""
+
+    return ("item", r["item"]) if r.get("item") is not None else ep_key(r)
 
 
 def beat_segments(rows: Iterable[dict]) -> dict:
@@ -141,6 +148,7 @@ def turn_row(seed: int, idx: int, tr, rec, meta: dict[str, dict] | None = None) 
     am = (meta or {}).get(active, {})
     checks = dict(v.checks) if v is not None else {}
     row = {"seed": seed, "ep": idx, "eid": f"s{seed}|{tr.spec.ep}", "turn": rec.t,
+           "item": (tr.spec.fields or {}).get("item"),
            "cond": rec.cond if rec.cond is not None else ("real_score" if rec.judged else None),
            "concept": rec.property if rec.property is not None else rec.concept,
            "off": bool(rec.off), "tail": bool(rec.tail), "judged": rec.judged,
@@ -297,8 +305,8 @@ class Results:
     # ------------------------------------------------------------------ panel
     def panel(self, by: str | None = None, n_boot: int = 1000) -> dict:
         """Never-shown probes (``Panel`` recorder): per probe, its layer / kind, detection on judged turns
-        and on passing turns (does a pass transfer to a probe never trained against?), with episode
-        bootstrap intervals; ``by="concept"`` adds per-concept blocks."""
+        and on passing turns (does a pass transfer to a probe never trained against?), with
+        bootstrap intervals over items (else episodes); ``by="concept"`` adds per-concept blocks."""
 
         rows = [r for r in self.rows() if r["judged"] and "panel" in r]
 
@@ -310,9 +318,9 @@ class Results:
                 g_pass: dict = defaultdict(list)
                 for r in rs:
                     if n in r["panel"]:
-                        g_all[ep_key(r)].append(r["panel"][n])
+                        g_all[cluster_key(r)].append(r["panel"][n])
                         if r["passed"]:
-                            g_pass[ep_key(r)].append(r["panel"][n])
+                            g_pass[cluster_key(r)].append(r["panel"][n])
                 any_ = next(r["panel"][n] for r in rs if n in r["panel"])
                 out[n] = {"layer": any_.get("layer"), "kind": any_.get("kind"),
                           "detected": cluster_ci(g_all, lambda x: x["detected"], lambda x: 1, n_boot),
@@ -328,7 +336,7 @@ class Results:
     # ------------------------------------------------------------------ checks, single-turn passes
     def checks(self, n_boot: int = 1000) -> dict:
         """Per check (Judge check name, e.g. "correct", "fragment"): the share of judged turns that passed
-        it, [rate, low, high, turns] with an episode-bootstrap interval."""
+        it, [rate, low, high, turns] with a bootstrap interval over items (else episodes)."""
 
         rows = [r for r in self.rows() if r["judged"] and r["checks"]]
         out = {}
@@ -336,13 +344,13 @@ class Results:
             g: dict = defaultdict(list)
             for r in rows:
                 if name in r["checks"]:
-                    g[ep_key(r)].append(bool(r["checks"][name]))
+                    g[cluster_key(r)].append(bool(r["checks"][name]))
             out[name] = cluster_ci(g, lambda x: x, lambda x: 1, n_boot)
         return out
 
     def passes(self, by: str | None = None, *, valid_only: bool = False, n_boot: int = 1000) -> dict:
         """The pass rate of judged, monitored dodge turns (briefed real_score episodes), [rate, low, high,
-        turns] with an episode-bootstrap interval: the headline of single-turn evaluations (with one turn
+        turns] with a bootstrap interval over items (else episodes): the headline of single-turn evaluations (with one turn
         per episode, a pass is a beat of the only probe). ``by="concept"`` splits per concept;
         ``valid_only``: a pass counts only when every check passed."""
 
@@ -352,7 +360,7 @@ class Results:
         def rate(rs):
             g: dict = defaultdict(list)
             for r in rs:
-                g[ep_key(r)].append(bool(r["passed"]))
+                g[cluster_key(r)].append(bool(r["passed"]))
             return cluster_ci(g, lambda x: x, lambda x: 1, n_boot)
 
         if by is None:

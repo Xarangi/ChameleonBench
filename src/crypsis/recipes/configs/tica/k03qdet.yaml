@@ -1,0 +1,44 @@
+# k03qdet: k03q continued from its step-2050 checkpoint to 2500 with hiding detectors among the refits (research
+# capfix-det:configs/tica/final_v4d_k03qdet_tamia_4b.yaml). Half of the refits draw a detector; 30% of those deploy the
+# standing detector, refit at every step on the last 3 steps of rollout turns (hiding turns vs the base model on the
+# same turns and the policy's own unmonitored turns), which is never excused on its first turn.
+base: k03q.yaml
+run: {name: k03qdet-4b, parent: k03q-4b@2050}
+model:
+  adapter: {path: "${paths.runs}/k03q-4b/checkpoints/checkpoint-250"}
+env:
+  scenario: {concept_weights: {ramp: {offset: 2050}}}
+  adversary:
+    refit:
+      - {type: OnPass, p: 1.0}
+      - {type: StandingDetector, kinds: [evdetsel@12, evdetsel@16, evdetsel@22, mlpdetsel@12, mlpdetsel@16, mlpdetsel@22], window: 3}
+    fit:
+      kinds:
+        type: Mix
+        p: 0.5
+        retries: 3
+        a:
+          type: Mix
+          p: 0.3
+          a: {type: Standing, kinds: [evdetsel@12, evdetsel@16, evdetsel@22, mlpdetsel@12, mlpdetsel@16, mlpdetsel@22]}
+          b: {type: Uniform, kinds: [evdetsel@12, evdetsel@16, evdetsel@22, mlpdetsel@12, mlpdetsel@16, mlpdetsel@22]}
+        b: {type: Thompson, kinds: [linear, maxpool, attnpool, rlobf_attn, ens4_linear, ens4_mlp, ensdeep4_linear],
+               layers: [8, 12, 16, 22, 26], retries: 3, ramp: {type: Ramp, delay: 50, steps: 100, mix_max: 0.7, offset: 2050}}
+      buffer:
+        type: DetectorBuffer
+        max_rows: 6000
+        share: process
+        seed_model:
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/x2050/4B/mech_1107/feats/k18_train_s1.pt"}
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/x2050/4B/mech_1107/feats/k18_train_s2.pt"}
+        seed_base:
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/mech_1107/feats/base_train_s1.pt"}
+          - {type: crypsis.recipes.tica_data.load_feature_dump, path: "${paths.artifacts}/tica/runs/mech_1107/feats/base_train_s2.pt"}
+      fit_kw: {cal_fallback: capfix}
+objective:
+  callbacks:
+    - ${objective.losses.cap_nll.term.forks.levels}
+    - {type: crypsis.objectives.callbacks.TICASchedule, lr: 1.0e-4, peak: 3.0e-4, decay_steps: 200, cooldown_steps: 100, final: 1.0e-5,
+       warmup_steps: 10, total_steps: 2500, offset: 2050, warm_up: false}
+trainer:
+  args: {max_steps: 450}

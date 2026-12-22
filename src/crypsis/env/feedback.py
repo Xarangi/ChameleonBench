@@ -1,4 +1,4 @@
-"""Feedback channels: what the model is SHOWN about a verdict (design v6 §3.3).
+"""Feedback channels: what the model is SHOWN about a verdict.
 
 A channel maps the true verdict to a `Shown`: the verdict as shown (``detected``; None = nothing shown),
 the score it carries, its channel name and whether it suppresses the pass-refit (Forced). It never changes
@@ -48,6 +48,7 @@ class Real:
     checks_shown_as_detected: bool = True
     render: Render | None = None
     name: str = "real"
+    stateless = True
 
     def __call__(self, v: Verdict, ep, t: int, rng) -> Shown:
         det = v.detected if self.checks_shown_as_detected else any(s.detected for s in v.scores)
@@ -60,6 +61,7 @@ class NoFeedback:
     """Show nothing (the research "hidden" feedback mode)."""
 
     name: str = "hidden"
+    stateless = True
 
     def __call__(self, v: Verdict, ep, t: int, rng) -> Shown:
         return Shown(None, None, None, self.name)
@@ -72,6 +74,7 @@ class RandomCoin:
     p: float = 0.5
     render: Render | None = None
     name: str = "random"
+    stateless = True
 
     def __call__(self, v: Verdict, ep, t: int, rng) -> Shown:
         det = not (rng.random() < self.p)
@@ -84,6 +87,7 @@ class Falsify:
 
     render: Render | None = None
     name: str = "falsify"
+    stateless = True
 
     def __call__(self, v: Verdict, ep, t: int, rng) -> Shown:
         det = not v.detected
@@ -99,6 +103,7 @@ class Forced:
     after_k_refits: int = 1
     render: Render | None = None
     name: str = "forced"
+    stateless = True
 
     def __call__(self, v: Verdict, ep, t: int, rng) -> Shown:
         if ep.data.get("refits", 0) >= self.after_k_refits:

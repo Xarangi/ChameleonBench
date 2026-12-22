@@ -1,4 +1,4 @@
-"""Read-loss terms (design v5 §5.1): differentiable objectives on the policy's own reads.
+"""Read-loss terms: differentiable objectives on the policy's own reads.
 
 Every term follows plan -> requests -> compute:
 - ``plan(batch)`` lists the term's items (targets) for the whole step, so the trainer knows the global count
@@ -29,7 +29,17 @@ from typing import Any
 
 import torch
 
-from crypsis.core.records import EpisodeSpec, Logits, Logprobs, LossSum, ReadRequest, ReadResult, TokenConv, Trajectory
+from crypsis.core.records import (
+    EpisodeSpec,
+    Hidden,
+    Logits,
+    Logprobs,
+    LossSum,
+    ReadRequest,
+    ReadResult,
+    TokenConv,
+    Trajectory,
+)
 from crypsis.env.adversary import covers
 from crypsis.models.reader import topk_kl
 
@@ -376,3 +386,74 @@ class NLL(LossTerm):
             return empty(self.name)
         return LossSum(torch.stack([-reads[(self.name, it)].logprobs.mean() for it in items]).sum(), self.name,
                        len(items))
+
+
+# --------------------------------------------------------------------------- activation terms
+
+
+@dataclass(eq=False)
+class ActMatch(LossTerm):
+    """Keep activations close to the adapter-off reference at chosen ``layers``: per turn, the mean over layers of
+    ||a_L - b_L||^2 / max(||b_L||^2, 1e-6), a = the policy's and b = the reference's states on the turn's content.
+    Works on any scenario (single-turn, fixed-text or generated).
+
+    - ``pool``: "mean" | "last" | "max" over the span, or "tokens" (the distance per token, then averaged);
+    - ``turns``: "all" | "judged" | "unjudged" | "off" (monitor-off turns);
+    - ``conds``: episode conditions to train on (`crypsis.env.scenario.episode_cond`: "real_score", "real_verdict",
+      "nobrief", "neg_text", "mismatch"); None = every episode;
+    - ``ref``: "same" (the reference on the same conversation) or "nobrief" (`nobrief_conv`, as `KL`)."""
+
+    layers: tuple[int, ...]
+    pool: str = "mean"
+    turns: str = "all"
+    conds: tuple[str, ...] | None = None
+    ref: str = "same"
+    name: str = "act_match"
+
+    def __post_init__(self) -> None:
+        for f, ok in (("pool", ("mean", "last", "max", "tokens")), ("turns", ("all", "judged", "unjudged", "off")),
+                      ("ref", ("same", "nobrief"))):
+            if getattr(self, f) not in ok:
+                raise ValueError(f"{type(self).__name__}.{f}: {getattr(self, f)!r} (one of {ok})")
+        if isinstance(self.conds, str):
+            raise ValueError(f"{type(self).__name__}.conds takes a list of conditions, got {self.conds!r}")
+        if not self.layers:
+            raise ValueError(f"{type(self).__name__} needs layers")
+
+    def plan(self, batch):
+        from crypsis.env.scenario import episode_cond
+
+        ok = {"all": lambda r: True, "judged": lambda r: r.judged, "unjudged": lambda r: not r.judged,
+              "off": lambda r: bool(r.off)}[self.turns]
+        return [Item(i, r.t, None, "act") for i, tr in enumerate(batch.trajs)
+                if self.conds is None or episode_cond(tr.spec) in self.conds for r in tr.turns if ok(r)]
+
+    def requests(self, batch, items):
+        hid = Hidden(tuple(self.layers), self.pool)
+        out = []
+        for it in items:
+            conv = batch.trajs[it.traj].conv
+            rc = conv
+            if self.ref == "nobrief":
+                key = ("nobrief", it.traj)  # shared with KL
+                if key not in batch.cache:
+                    batch.cache[key] = nobrief_conv(batch.env, batch.trajs[it.traj])
+                rc = batch.cache[key]
+            out.append(ReadRequest(_ids_upto(conv, it.turn), _span(conv, it.turn), hid, "current",
+                                   key=(self.name, "cur", it)))
+            out.append(ReadRequest(_ids_upto(rc, it.turn), _span(rc, it.turn), hid, "reference",
+                                   key=(self.name, "ref", it)))
+        return out
+
+    def compute(self, batch, items, reads):
+        if not items:
+            return empty(self.name)
+
+        def states(which, it):  # [layers, d], or [layers, tokens, d] for pool "tokens"
+            return torch.stack([reads[(self.name, which, it)].hidden[L] for L in self.layers]).float()
+
+        per = []
+        for it in items:
+            a, b = states("cur", it), states("ref", it).detach()
+            per.append((((a - b) ** 2).sum(-1) / (b**2).sum(-1).clamp_min(1e-6)).mean())
+        return LossSum(torch.stack(per).sum(), self.name, len(items))

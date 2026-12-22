@@ -39,6 +39,8 @@ HI = ["zzzz", "zzzy", "zzyz", "zyzz", "yzzz", "zzyy", "zyzy", "yyzz"]  # raw ~ 5
 class FakeRefit:
     """Stands in for ForkRefit: records the fork it was given and returns a FakeProbe with ``thr``."""
 
+    stateless = True
+
     def __init__(self, thr=0.0, fail=False):
         self.thr, self.fail, self.calls = thr, fail, []
 

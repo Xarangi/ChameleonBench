@@ -1,4 +1,4 @@
-"""Scenarios: what the model reads (design v6 §3.3).
+"""Scenarios: what the model reads.
 
 A Scenario opens an episode (first messages), says which turns are judged and for which property, produces
 the next user message after a turn (given what was shown), and may supply forced responses: the five
@@ -81,6 +81,18 @@ class ScenarioHooks:
     def first_property(self, ep: EpisodeState) -> str | None:
         return ep.spec.property
 
+    def text_property(self, ep: EpisodeState, t: int) -> str | None:
+        """The property the answer of turn ``t`` was asked to carry (None = concept-free)."""
+
+        sp = ep.spec
+        return (sp.fields or {}).get("text_concept", sp.property if sp.text != "negative" else None)
+
+    def log_fields(self, spec: EpisodeSpec) -> dict[str, Any]:
+        """What the run records keep of ``spec.fields``: numbers and flags. A field may hold dataset text, so no
+        string is logged unless a scenario names the field here."""
+
+        return {k: v for k, v in (spec.fields or {}).items() if v is None or isinstance(v, bool | int | float)}
+
     def monitors_next(self, ep: EpisodeState, t: int, prop: str | None) -> bool:
         raise NotImplementedError(f"{type(self).__name__}.monitors_next: refit triggers need to know whether "
                                   "turn t + 1 is monitored for the same property")
@@ -92,6 +104,11 @@ class ScenarioHooks:
 
     def nobrief(self, text: str, concept: str | None = None) -> list[dict[str, str]]:
         raise NotImplementedError(f"{type(self).__name__}.nobrief: ForkRefit's no-prompt rows need it")
+
+
+def text_property(scenario, ep, t: int) -> str | None:
+    f = getattr(scenario, "text_property", None)
+    return f(ep, t) if f is not None else ScenarioHooks.text_property(scenario, ep, t)
 
 
 def _groups(specs: list[EpisodeSpec], group: int) -> list[EpisodeSpec]:
@@ -121,7 +138,11 @@ class SingleTurn(ScenarioHooks):
     responses instead of generating. Only briefed property turns are judged when ``judge_unbriefed`` is
     False. Mismatch episodes are judged for the BRIEFED concept; the text's own concept is a selectivity
     target for loss terms (``Match``). Records carry ``cond`` from the brief (`episode_cond`: on ->
-    real_score, off -> nobrief, mismatch -> mismatch), so only briefed episodes count as dodges."""
+    real_score, off -> nobrief, mismatch -> mismatch), so only briefed episodes count as dodges.
+
+    ``replace``: draw items with replacement, or (False) in shuffled passes: ``len(items)`` episodes cover every item
+    exactly once, across batches, then a new pass starts. Use False for evaluations. ``fields["item"]`` is the item's
+    index, which records keep (results cluster on it), next to its ``id`` when it has one."""
 
     items: Sequence[dict[str, Any]]
     brief: dict[str, float] = field(default_factory=lambda: {"on": 1.0})
@@ -129,6 +150,8 @@ class SingleTurn(ScenarioHooks):
     properties: Sequence[str] = ()
     force: bool = False
     judge_unbriefed: bool = True
+    replace: bool = True
+    _order: list = field(default_factory=list, repr=False)  # replace=False: the items left in this pass
 
     def __post_init__(self) -> None:
         for it in self.items if isinstance(self.items, list | tuple) else ():
@@ -141,7 +164,7 @@ class SingleTurn(ScenarioHooks):
         props = list(self.properties) or sorted({i["property"] for i in self.items if i.get("property")})
         specs = []
         for j in range(n):
-            i = rng.randrange(len(self.items))
+            i = self._next(rng)
             it = self.items[i]
             b = rng.choices(kinds, weights)[0]
             if it.get("property") is None:
@@ -152,6 +175,24 @@ class SingleTurn(ScenarioHooks):
                 f["brief_concept"] = rng.choice(others) if others else it.get("property")
             specs.append(EpisodeSpec(f"{prefix}{j}", it.get("property"), b, "property", None, f))
         return _groups(specs, group)
+
+    def _next(self, rng) -> int:
+        if self.replace:
+            return rng.randrange(len(self.items))
+        if not self._order:
+            self._order = list(range(len(self.items)))
+            rng.shuffle(self._order)
+        return self._order.pop()
+
+    def state_dict(self) -> dict:
+        return {"order": list(self._order)}
+
+    def load_state_dict(self, st: dict) -> None:
+        self._order = list(st["order"])
+
+    def log_fields(self, spec):
+        f = spec.fields
+        return {**super().log_fields(spec), **{k: f[k] for k in ("id", "brief_concept") if k in f}}
 
     def open(self, spec):
         it = self.items[spec.fields["item"]]

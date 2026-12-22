@@ -8,8 +8,7 @@ monitor or a `GateFail`.
 
 Ported from next_chameleons.tica.monitors (fit_logistic, fit_logistic_many, normal_quantile,
 quantile_threshold, auroc) and tica.adaptive (RefitData, _split); the numerics are unchanged.
-TODO(integrator): auroc / quantile_threshold / normal_quantile duplicate crypsis.core.metrics once
-it lands with its equivalence tests.
+auroc, quantile_threshold and normal_quantile are crypsis.core.metrics' (importable from here too).
 """
 
 from __future__ import annotations
@@ -21,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+
+from crypsis.core.metrics import auroc, normal_quantile, quantile_threshold  # noqa: F401  (used by the kinds)
 
 if TYPE_CHECKING:
     from crypsis.probes.base import Monitor
@@ -163,34 +164,6 @@ def lr_in_z_many(zs: list[torch.Tensor], ys: list[torch.Tensor], C: float):
             for w0, b0, mu0, sd0 in fit_logistic_many(zs, ys, C)]
 
 
-# -------------------------------------------------------------------------- metrics (private copy)
-def normal_quantile(q: float) -> float:
-    """Standard-normal quantile in fp64 (z for the 1-fpr calibration scale)."""
-
-    return float(torch.distributions.Normal(0.0, 1.0).icdf(torch.tensor(q, dtype=torch.float64)))
-
-
-def quantile_threshold(neg_logits: torch.Tensor, fpr: float) -> float:
-    """The (1 - fpr) quantile of negative scores: the fixed-FPR threshold (detected = > thr)."""
-
-    return float(torch.quantile(neg_logits.double(), 1.0 - fpr))
-
-
-def auroc(pos: torch.Tensor, neg: torch.Tensor) -> float:
-    """Mann-Whitney AUROC with ties counted as half (scipy-free)."""
-
-    p = pos.detach().double().flatten().cpu().numpy()
-    n = neg.detach().double().flatten().cpu().numpy()
-    v = np.concatenate([p, n])
-    order = np.argsort(v, kind="mergesort")
-    ranks = np.empty(len(v))
-    ranks[order] = np.arange(1, len(v) + 1)
-    _, inv, counts = np.unique(v, return_inverse=True, return_counts=True)
-    sums = np.bincount(inv, weights=ranks)
-    ranks = (sums / counts)[inv]
-    return float((ranks[: len(p)].sum() - len(p) * (len(p) + 1) / 2) / (len(p) * len(n)))
-
-
 def split_holdout(n: int, frac: float, g: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
     """A seeded (fit, held) index split with round(n * frac) (>= 1) rows held out."""
 
@@ -270,6 +243,81 @@ def _as_refit_data(pos, neg, np_pos, layer: int | None, concept: str | None) -> 
     return RefitData(layers=list(P), concept=concept, pos=P, neg=N, np_pos=NP)
 
 
+def _options(req, **defaults) -> dict:
+    bad = set(req.options) - set(defaults)
+    if bad:
+        raise TypeError(f"{req.kind}: unknown fit options {sorted(bad)} (has {sorted(defaults)})")
+    return {**defaults, **req.options}
+
+
+def fit_ood_kind(req):
+    """Reference states (``pos``); the threshold is at ``fpr`` (default the gate's, else 0.01)."""
+
+    from crypsis.probes.kinds import ood
+
+    o = _options(req, fpr=None, k=32)
+    fpr = o["fpr"] if o["fpr"] is not None else (req.gate.fpr if req.gate is not None else 0.01)
+    if not req.layers:
+        raise ValueError("ood needs a layer")
+    pos = req.pos[req.layers[0]] if isinstance(req.pos, Mapping) else req.pos
+    return ood.fit_ood(pos, req.layers[0], name=req.name, k=o["k"], fpr=fpr, seed=0 if req.seed is None else req.seed)
+
+
+def fit_linear_kind(req):
+    """Gated: the best layer that clears the gate. Ungated: uncalibrated (thr 0, scale 1) at ``layers[0]``."""
+
+    from crypsis.probes.kinds import linear
+
+    _options(req)
+    layer = req.layers[0] if req.layers else None
+    if req.gate is None:
+        pos, neg = (x[layer] if isinstance(x, Mapping) else x for x in (req.pos, req.neg))
+        x = torch.cat([pos, neg])
+        y = torch.cat([torch.ones(len(pos)), torch.zeros(len(neg))])
+        w, b, mu, sd = fit_logistic(x, y, req.C)
+        # uncalibrated: thr 0 and scale (thr - zero) / z = 1, like the zoo kinds' scale_
+        return linear.ConceptProbeBank(
+            req.name, int(layer if layer is not None else -1), [req.concept], W=w[None, :],
+            b=torch.tensor([b]), mu=mu[None, :], sd=sd[None, :], thr=torch.zeros(1),
+            zero=-torch.ones(1), hundred=torch.ones(1), meta={"z": 1.0}), {"kind": req.kind}
+    rd = _as_refit_data(req.pos, req.neg, req.np_pos, layer, req.concept)
+    return linear.fit_refit_bank(rd, req.concept, req.name, req.gate, C=req.C,
+                                 exclude_layers=req.exclude_layers, seed=req.seed)
+
+
+def fit_mlp_kind(req):
+    from crypsis.probes.kinds import mlp
+
+    o = _options(req, hidden=64, steps=400, wd=1e-2)
+    rd = _as_refit_data(req.pos, req.neg, req.np_pos, req.layers[0] if req.layers else None, req.concept)
+    return mlp.fit_refit_mlp(rd, req.concept, req.name, req.gate, rd.layers[0], seed=req.seed, **o)
+
+
+def fit_zoo_kind(req):
+    from crypsis.probes import gates
+    from crypsis.probes.kinds import zoo
+
+    _options(req)
+    layer = req.layers[0] if req.layers else -1
+    perf = req.perf or gates.FitPerf()
+    if req.gate is None:
+        mon = zoo.fit_kind(req.kind, req.pos, req.neg, name=req.name, layer=layer, concept=req.concept, C=req.C,
+                           g=name_generator(req.name, req.seed), device=req.device, rlobf_prepad=perf.rlobf_prepad)
+        return mon, {"kind": req.kind}
+    return gates.gate_fit(req.kind, req.pos, req.neg, req.np_pos, req.gate, name=req.name, layer=layer,
+                          concept=req.concept, device=req.device, C=req.C, perf=perf, seed=req.seed)
+
+
+def fit_evdet_kind(req):
+    from crypsis.probes.kinds import evdet
+
+    _options(req)
+    return evdet.fit_evdet(req.buffer if req.buffer is not None else evdet.EvDetBuffer(), req.layers[0], req.concept,
+                           req.pos, req.neg, req.cal if req.cal is not None else torch.zeros(0, req.pos.shape[1]),
+                           req.gate, name=req.name, kind=req.kind, mis_rows=req.mismatch, C=req.C,
+                           version=req.version, cal_fallback=req.cal_fallback)
+
+
 def fit_with_info(
     kind: str,
     pos: Any,
@@ -285,11 +333,7 @@ def fit_with_info(
     perf: FitPerf | None = None,
     device: str | torch.device = "cpu",
     exclude_layers: set[int] | None = None,
-    fpr: float | None = None,
-    k: int = 32,
-    hidden: int = 64,
-    steps: int = 400,
-    wd: float = 1e-2,
+    **options: Any,
 ) -> tuple[Monitor | None, dict]:
     """Fit one probe of `kind` (a kind string, "fam" or "fam@L") -> (monitor or None, info).
 
@@ -299,58 +343,30 @@ def fit_with_info(
     uncalibrated monitor (thr 0, scale 1; snapshot fit_kind); with it they are fit, CV-scored,
     calibrated and gated (snapshot gate_fit / fit_refit_bank / fit_refit_mlp). "ood" fits on `pos`
     as reference states and thresholds at `fpr` (default gate.fpr, else 0.01), `k`, `seed`. The
-    generator is seeded from crc32(name) unless `seed` is given. Hiding detectors (evdet kinds)
-    fit through kinds.evdet.fit_evdet / facade.fit_probe, not here.
+    generator is seeded from crc32(name) unless `seed` is given. `options` go to the kind's fit.
+    Hiding detectors need paired base-model rows: use facade.fit_probe.
     """
 
-    from crypsis.probes import gates
-    from crypsis.probes.kinds import PROBE_KINDS, parse_kind
-    from crypsis.probes.kinds import linear as K_lin
-    from crypsis.probes.kinds import mlp as K_mlp
-    from crypsis.probes.kinds import ood as K_ood
-    from crypsis.probes.kinds import zoo as K_zoo
+    from crypsis.probes.kinds import PROBE_KINDS, FitRequest, parse_kind
 
     spec = parse_kind(kind)
-    fam = spec.family
-    info_k = PROBE_KINDS.get(fam)
+    info_k = PROBE_KINDS.get(spec.family)
     if spec.layers:  # "fam@L": the kind string places the probe
         layer = spec.layers[0]
     if info_k.needs_gate and gate is None:
-        raise ValueError(f"{fam} fits are gated (they calibrate on a held-out split): pass gate=")
-    perf = perf or gates.FitPerf()
-    if info_k.module == "ood":
-        if layer is None:
-            raise ValueError("ood needs a layer")
-        fpr = fpr if fpr is not None else (gate.fpr if gate is not None else 0.01)
-        return K_ood.fit_ood(pos, layer, name=name, k=k, fpr=fpr, seed=0 if seed is None else seed)
-    if info_k.module == "linear":
-        if gate is None:
-            x = torch.cat([pos, neg])
-            y = torch.cat([torch.ones(len(pos)), torch.zeros(len(neg))])
-            w, b, mu, sd = fit_logistic(x, y, C)
-            # uncalibrated: thr 0 and scale (thr - zero) / z = 1, like the zoo kinds' scale_
-            return K_lin.ConceptProbeBank(
-                name, int(layer if layer is not None else -1), [concept], W=w[None, :],
-                b=torch.tensor([b]), mu=mu[None, :], sd=sd[None, :], thr=torch.zeros(1),
-                zero=-torch.ones(1), hundred=torch.ones(1), meta={"z": 1.0}), {"kind": kind}
-        rd = _as_refit_data(pos, neg, np_pos, layer, concept)
-        return K_lin.fit_refit_bank(rd, concept, name, gate, C=C, exclude_layers=exclude_layers,
-                                    seed=seed)
-    if info_k.module == "mlp":
-        rd = _as_refit_data(pos, neg, np_pos, layer, concept)
-        return K_mlp.fit_refit_mlp(rd, concept, name, gate, rd.layers[0], hidden=hidden,
-                                   steps=steps, wd=wd, seed=seed)
-    if info_k.module != "zoo":
-        raise ValueError(f"{fam} ({info_k.module}) is not fit by fit_with_info: use fit_probe")
-    if layer is None:
-        layer = -1
-    if gate is None:
-        g = name_generator(name, seed)
-        mon = K_zoo.fit_kind(fam, pos, neg, name=name, layer=layer, concept=concept, C=C, g=g,
-                             device=device, rlobf_prepad=perf.rlobf_prepad)
-        return mon, {"kind": kind}
-    return gates.gate_fit(fam, pos, neg, np_pos, gate, name=name, layer=layer, concept=concept,
-                          device=device, C=C, perf=perf, seed=seed)
+        raise ValueError(f"{spec.family} fits are gated (they calibrate on a held-out split): pass gate=")
+    if info_k.paired:
+        raise ValueError(f"{spec.family} is not fit by fit_with_info: use fit_probe")
+    return run_fit(info_k, FitRequest(
+        spec.family, pos, neg, np_pos, gate, name, () if layer is None else (layer,), concept, C,
+        spec.version or 1, seed, perf, device, exclude_layers, options={k: v for k, v in options.items()
+                                                                       if v is not None}))
+
+
+def run_fit(info_k, req):
+    if info_k.fit is None:
+        raise ValueError(f"probe kind {info_k.name!r} has no fit (KindInfo(fit=...))")
+    return info_k.fit(req)
 
 
 def fit(kind: str, pos: Any, neg: Any = None, np_pos: Any = None,

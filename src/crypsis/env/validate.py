@@ -18,6 +18,7 @@ def has_hook(scenario, name: str) -> bool:
 def _needs(part, adv, where: str, out: list[str], scenario) -> None:
     """Requirements of an initial deployment / trigger / fit pipeline ``part``."""
 
+    from crypsis.env.detectors import StandingDetector
     from crypsis.env.fitdata import ForkRefit, detector_kind
     from crypsis.env.initial import BasePanel, ForkFit, SwitchFork
     from crypsis.env.triggers import EveryK, OnCatch, OnPass
@@ -44,14 +45,27 @@ def _needs(part, adv, where: str, out: list[str], scenario) -> None:
             _needs(part.fit, adv, f"{where}.fit", out, scenario)
         return
     if isinstance(part, ForkRefit):
-        kinds = list(getattr(part.kinds, "kinds", None) or [getattr(part.kinds, "kind", "linear")])
+        kinds = part.kinds.support()
+        if _has_standing(part.kinds) and not any(isinstance(t, StandingDetector) for t in adv.refit):
+            out.append(f"{where}: the kind choice deploys standing detectors, but adversary.refit has no "
+                       "StandingDetector to fit them")
         if not all(_detector(k, detector_kind) for k in kinds) and not has_hook(scenario, "nobrief"):
             out.append(f"{where} (ForkRefit) reads no-prompt rows: {name} has no nobrief()")
+
+
+def _has_standing(picker) -> bool:
+    from crypsis.env.kinds import Mix, Standing
+
+    return isinstance(picker, Standing) or (isinstance(picker, Mix)
+                                            and (_has_standing(picker.a) or _has_standing(picker.b)))
 
 
 def _detector(kind: str, detector_kind) -> bool:
     try:
         from crypsis.probes import parse_kind
+        from crypsis.env.kinds import STANDING
+
+        kind = kind.removeprefix(STANDING)
 
         return detector_kind(parse_kind(kind).family)
     except Exception:  # noqa: BLE001 - an unknown kind is reported when it is fitted
@@ -62,6 +76,25 @@ def _multi(scenario) -> bool:
     from crypsis.env.scenario import SingleTurn
 
     return not isinstance(scenario, SingleTurn)
+
+
+def _all_parts(env):
+    """(where, part) for every part of the Env that may define ``validate(env) -> list of problems``."""
+
+    adv, judge = env.adversary, env.judge
+    parts = [("scenario", env.scenario), ("judge", judge), ("judge.gate", getattr(judge, "gate", None)),
+             ("feedback", env.feedback), ("reward", env.reward)]
+    parts += [(f"judge.checks[{i}]", c) for i, c in enumerate(getattr(judge, "checks", ()) or ())]
+    parts += [(f"reward term {t.name!r}", t) for t in getattr(env.reward, "terms", ())]
+    if adv is not None:
+        parts += [("adversary.initial", adv.initial), ("adversary.initial.first", getattr(adv.initial, "first", None)),
+                  ("adversary.initial.switched", getattr(adv.initial, "switched", None))]
+        parts += [(f"adversary.refit[{i}]", t) for i, t in enumerate(adv.refit)]
+        parts += [(f"fit pipeline {i}", f) for i, f in enumerate(adv.fitters())]
+        parts += [(f"PerBatch.fit of adversary.refit[{i}]", t.fit) for i, t in enumerate(adv.refit)
+                  if callable(getattr(t, "fit", None))]
+        parts += [("kind choice", f.kinds) for f in adv.fitters() if getattr(f, "kinds", None) is not None]
+    return [(w, p) for w, p in parts if p is not None and p is not env]
 
 
 def problems(env) -> list[str]:
@@ -81,6 +114,10 @@ def problems(env) -> list[str]:
         if adv.fit is not None:
             _needs(adv.fit, adv, "adversary.fit", out, sc)
     checks = list(getattr(judge, "checks", ()) or ())
+    for where, part in _all_parts(env):
+        f = getattr(part, "validate", None)
+        if callable(f):
+            out.extend(f"{where} ({type(part).__name__}): {p}" for p in f(env) or ())
     names = [c.name for c in checks]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:

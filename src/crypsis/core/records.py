@@ -1,4 +1,4 @@
-"""Typed records shared by the env, the reader, the objectives and the trainers (design v5 §3.4, §4.3).
+"""Typed records shared by the env, the reader, the objectives and the trainers.
 
 Everything here is plain data: no model calls, no torch ops beyond holding tensors. The rule is token-first:
 a conversation is the append-only list of token ids the model actually saw or produced, cut into role

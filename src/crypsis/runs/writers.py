@@ -1,11 +1,12 @@
-"""Append-only run files (design §8.2-8.3).
+"""Append-only run files.
 
 - ``GzAppender``: rows buffered in memory and appended as ONE complete gzip member per ``flush()`` (the run
   recorder flushes per batch). A crash loses at most the unflushed batch and can leave a truncated last member;
   ``read_gz_jsonl`` reads every complete line and drops a truncated tail.
 - ``turn_row`` / ``text_row``: the per-turn record without text, and the text of the same turn keyed by
-  (step, ep, t). Any text nested in spec fields, gate stats or ``extra`` is moved out of the turns row by
-  ``split_text`` (keys in TEXT_KEYS, and any string longer than MAX_STR).
+  (step, ep, t). Spec fields reach the turns row only through the scenario's ``log_fields`` (`spec_fields`);
+  text nested in gate stats or ``extra`` is moved out by ``split_text`` (keys in TEXT_KEYS, and any string
+  longer than MAX_STR).
 """
 
 from __future__ import annotations
@@ -147,13 +148,28 @@ def _event(e) -> dict:
     return {"kind": e.kind, "monitor": e.monitor, **detail}
 
 
-def turn_row(rec, ep, ids: dict[str, Any]) -> tuple[dict, dict]:
-    """(turns row, moved text) for one TurnRecord. ``ids`` = {session, rank, step, batch, version, ...context}."""
+def spec_fields(spec, log_fields=None) -> tuple[dict, dict]:
+    """(loggable fields, the rest) of an episode spec. What is loggable is the scenario's to say
+    (``Scenario.log_fields(spec) -> dict`` without text); without it, numbers and flags only: a string may be
+    text, however short."""
+
+    full = dict(spec.fields or {})
+    if log_fields is not None:
+        logged = dict(log_fields(spec))
+    else:
+        logged = {k: v for k, v in full.items() if v is None or isinstance(v, (bool, int, float))}
+    logged, _ = split_text(logged)  # a scenario that returns text by mistake still leaks none of it
+    return logged, {f"fields.{k}": v for k, v in full.items() if k not in logged or logged[k] != v}
+
+
+def turn_row(rec, ep, ids: dict[str, Any], log_fields=None) -> tuple[dict, dict]:
+    """(turns row, moved text) for one TurnRecord. ``ids`` = {session, rank, step, batch, version, ...context};
+    ``log_fields``: the scenario's (`spec_fields`)."""
 
     sp = ep.spec
     v = rec.verdict
     moved: dict[str, Any] = {}
-    fields, m = split_text(dict(sp.fields or {}), "fields")
+    fields, m = spec_fields(sp, log_fields)
     if rec.t == 0:
         moved.update(m)
     extra, m = split_text(dict(rec.extra), "extra")
@@ -163,7 +179,8 @@ def turn_row(rec, ep, ids: dict[str, Any]) -> tuple[dict, dict]:
         **ids, "ep": rec.ep, "eid": f"s{seed}|{rec.ep}" if seed is not None else rec.ep, "group": sp.group,
         "t": rec.t, "turn": rec.t, "brief": sp.brief, "text_kind": sp.text, "property": rec.property,
         "concept": rec.concept, "text_concept": rec.text_concept, "cond": rec.cond, "off": bool(rec.off),
-        "tail": bool(rec.tail), "judged": rec.judged, "finished": rec.gen.finished, "ep_done": rec.finished, "fields": fields,
+        "tail": bool(rec.tail), "judged": rec.judged, "finished": rec.gen.finished, "ep_done": rec.finished,
+        "item": (sp.fields or {}).get("item"), "fields": fields,
         "detected": v.detected if v is not None else None, "passed": v.passed if v is not None else None,
         "why": v.why if v is not None else None, "verdict_version": v.version if v is not None else None,
         "checks": dict(v.checks) if v is not None else {}, "judges": list(v.judges) if v is not None else [],

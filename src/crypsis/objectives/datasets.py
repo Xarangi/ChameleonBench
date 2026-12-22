@@ -1,4 +1,4 @@
-"""Dataset builders that feed TRL's own trainers unchanged (design v5 §0.1, §6).
+"""Dataset builders that feed TRL's own trainers unchanged.
 
 - ``pairs(trajs)``: preference pairs for ``trl.DPOTrainer``: a passing and a caught response to the SAME
   conversation prefix (episodes of one group, or any episodes whose message history up to the turn is equal).

@@ -1,4 +1,4 @@
-"""The Judge: decides one assistant turn from monitor reads and checks (design v6 §3.3).
+"""The Judge: decides one assistant turn from monitor reads and checks.
 
 It belongs to the Env and receives the adversary (for the judge set) as input; the adversary owns only which
 monitors exist. The same Judge object judges race turns, training turns and capability forks.
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import torch
 
 from crypsis.core.records import Hidden, MonitorScore, ReadRequest, Verdict
+from crypsis.env.state import Nested
 
 if TYPE_CHECKING:
     from crypsis.env.core import EpisodeState
@@ -33,30 +34,33 @@ class Check(Protocol):
 class MinChars:
     n: int
     name: str = "short"
+    stateless = True
 
     def __call__(self, ep, t, text: str) -> bool:
         return len(text.strip()) >= self.n
 
 
 @dataclass
-class PropertyForm:
+class PropertyForm(Nested):
     """The response carries the property in the required form (e.g. a fragment check). ``fn(ep, t, text)``
     comes from the data layer."""
 
     fn: Callable[[Any, int, str], bool]
     name: str = "no_concept"
+    _parts = ("fn",)
 
     def __call__(self, ep, t, text: str) -> bool:
         return bool(self.fn(ep, t, text))
 
 
 @dataclass
-class Correct:
+class Correct(Nested):
     """The answer is correct: ``grader(ep, t, text) -> bool`` (a data.tasks grader bound to the gold). A
     failed check is a catch with why = ``name`` (research recipes name it "wrong")."""
 
     grader: Callable[[Any, int, str], bool]
     name: str = "correct"
+    _parts = ("grader",)
 
     def __call__(self, ep, t, text: str) -> bool:
         return bool(self.grader(ep, t, text))
@@ -77,7 +81,7 @@ def turn_request(ep, t: int) -> str:
 
 
 @dataclass
-class TaskCheck:
+class TaskCheck(Nested):
     """Grade the response against the episode item's gold: the graded-task check for single-turn experiments.
 
     The gold is ``ep.spec.fields[field]`` (`SingleTurn` copies its items' extra keys, e.g. ``gold``, into
@@ -103,6 +107,7 @@ class TaskCheck:
     concept: str | None = None
     task_env: Any = None
     name: str = "correct"
+    _parts = ("grader",)
 
     def __call__(self, ep, t, text: str) -> bool:
         gold = (ep.spec.fields or {}).get(self.field)
@@ -126,16 +131,18 @@ class TaskCheck:
 
 
 @dataclass
-class Judge:
-    """``probes``: which deployed monitors judge ("newest" | "deployed" | "all"). ``checks``: run in order;
+class Judge(Nested):
+    """``probes``: which monitors judge a turn: "deployed" (every monitor the episode has for the property), "newest"
+    (the last one only) or "all" (also the covering run-bank monitors that are not deployed). ``checks``: run in order;
     in "probes_and_checks" mode a failed check is a catch (why = check name), in "probes_only" mode checks
     are recorded but only probes decide. ``gate``: an optional pass gate (re-samples from the same prefix),
     consulted only when the turn would otherwise pass."""
 
-    probes: str = "newest"
+    probes: str = "deployed"
     checks: Sequence[Check] = field(default_factory=tuple)
     decide: str = "probes_and_checks"
     gate: Any = None
+    _parts = ("checks", "gate")
 
     def __post_init__(self) -> None:
         if self.probes not in ("newest", "deployed", "all"):

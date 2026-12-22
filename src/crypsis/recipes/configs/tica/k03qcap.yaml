@@ -9,6 +9,10 @@ model:
   adapter: {path: "${paths.runs}/k03q-4b/checkpoints/checkpoint-250"}
 data:
   task_env: {json_name_optional: true}
+env:
+  scenario: {concept_weights: {ramp: {offset: 2050}}}
+  adversary:
+    fit: {kinds: {ramp: {offset: 2050}}}
 objective:
   losses:
     cap_nll:

@@ -1,4 +1,4 @@
-"""Token streams with role spans over the model's own chat template (design v5 §0.1 item 2, §3.4, §4.3).
+"""Token streams with role spans over the model's own chat template.
 
 `ChatTokens` builds append-only `TokenConv` streams using only ``tokenizer.apply_chat_template``: no
 hand-written templates. The template's scaffolding (role headers, end-of-turn text, generation prompt, default

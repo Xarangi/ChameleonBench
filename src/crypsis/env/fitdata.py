@@ -1,4 +1,4 @@
-"""Fit data and the refit pipeline: forks of an episode prefix -> reads -> fit (design v6 §4.1).
+"""Fit data and the refit pipeline: forks of an episode prefix -> reads -> fit.
 
 A refit is three steps:
 
@@ -20,6 +20,7 @@ property (research TICA_CUM_REFIT), each read behind its own prefix. That histor
 from __future__ import annotations
 
 import random
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,14 +28,27 @@ from typing import Any
 import torch
 
 from crypsis.core.records import AdversaryEvent, Hidden, ReadRequest, TokenConv
+from crypsis.env.detectors import DetectorBuffer, deploy_standing
+from crypsis.env.state import load_part, part_state
+from crypsis.env.kinds import STANDING, Fixed, Uniform  # noqa: F401 - Uniform: re-exported
+
+def _insample(info: Mapping) -> bool:
+    """The gate was scored on the fit rows themselves (too few rows to hold any out)."""
+
+    layers = info.get("layers")
+    rows = list(layers.values()) if isinstance(layers, Mapping) else []
+    return bool(info.get("insample") or any(isinstance(r, Mapping) and r.get("insample") for r in rows))
+
 
 EVDET_CAL = 64  # base-only calibration forks per detector refit (evdet_defender.CAL_READS)
 
 
 def detector_kind(fam: str) -> bool:
-    from crypsis.probes.kinds import evdet
+    """A hiding detector: fit on the policy's states against the base model's on the same forks."""
 
-    return fam in evdet.KINDS
+    from crypsis.probes.kinds import PROBE_KINDS
+
+    return PROBE_KINDS.get(fam).paired
 
 
 def other_negatives(rng: random.Random, texts: Mapping[str, Sequence[str]], others: list, near: list, n: int,
@@ -79,8 +93,9 @@ class Forks:
     in-context negatives); ``negatives``: concept-free texts; ``hard``: matched hard negatives per concept
     (up to half the other-concept draws); ``extra_pos``: extra positive texts per concept; ``sizes``: draws
     per class (research episode_fork); ``families`` + ``family_neg_frac``: same-family negatives;
-    ``np_in_fit``: even no-prompt rows are fit positives (research refit_np_in_fit). Label-cleaned negatives
-    (research neg_labels) are a data preparation step: pass the cleaned texts."""
+    ``np_in_fit``: even no-prompt rows are fit positives (research refit_np_in_fit). ``labels``: text id
+    (`crypsis.data.concepts.text_id`) -> {concept: probability that the text has it}; a text at or above
+    ``label_thr`` for the fitted concept is not used as its negative (research neg_labels / neg_label_thr)."""
 
     texts: Mapping[str, Sequence[str]] = field(repr=False)
     negatives: Sequence[str] = field(default=(), repr=False)
@@ -91,15 +106,29 @@ class Forks:
     family_neg_frac: float = 0.0
     np_in_fit: bool = True
     cumulative: bool = False
+    labels: Mapping[str, Mapping[str, float]] | None = field(default=None, repr=False)
+    label_thr: float = 0.5
+    _clean: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def _negatives(self, concept: str) -> tuple[dict[str, list], list]:
+        """(the other concepts' texts, the concept-free texts) usable as negatives for ``concept``."""
+
+        if self.labels is None:
+            return {c: list(v) for c, v in self.texts.items() if c != concept}, list(self.negatives)
+        if concept not in self._clean:
+            from crypsis.data.concepts import clean_negatives
+
+            clean = lambda ts: clean_negatives(list(ts), concept, self.labels, self.label_thr)  # noqa: E731
+            self._clean[concept] = ({c: clean(v) for c, v in self.texts.items() if c != concept}, clean(self.negatives))
+        return self._clean[concept]
 
     def plan(self, rng: random.Random, concept: str, kind: str = "linear") -> FitPlan:
         ef = {"pos": 24, "np": 10, "other": 16, "free": 8, **self.sizes}
-        texts = {c: list(v) for c, v in self.texts.items()}
-        if concept not in texts or len(texts) < 2:
+        if concept not in self.texts or len(self.texts) < 2:
             raise ValueError("fork fits need texts for >= 2 concepts, including the fitted one")
-        pos_t = texts[concept] + list(self.extra_pos.get(concept, ()))
-        free_negs = list(self.negatives)
-        others = [c for c in texts if c != concept and texts[c]]
+        pos_t = list(self.texts[concept]) + list(self.extra_pos.get(concept, ()))
+        texts, free_negs = self._negatives(concept)
+        others = [c for c in texts if texts[c]]
         hard = list(self.hard.get(concept) or [])
         n_hard = min(len(hard), ef["other"] // 2)
         fam = dict(self.families) if self.family_neg_frac > 0 else {}
@@ -110,11 +139,11 @@ class Forks:
                  + [("neg", x) for x in other_negatives(rng, texts, others, near, ef["other"] - n_hard,
                                                          self.family_neg_frac)]
                  + [("neg", x) for x in rng.sample(free_negs, min(ef["free"], len(free_negs)))])
-        from crypsis.probes import parse_kind
+        from crypsis.probes import PROBE_KINDS, parse_kind
 
         fam_k = parse_kind(kind).family
         if detector_kind(fam_k):
-            mis = [x for k_, x in picks if k_ == "neg"] if fam_k.endswith("sel") else []
+            mis = [x for k_, x in picks if k_ == "neg"] if PROBE_KINDS.get(fam_k).mismatch else []
             picks = [p for p in picks if p[0] == "pos"]
             used = {x for _, x in picks}
             rest = [x for x in pos_t if x not in used]
@@ -126,33 +155,6 @@ class Forks:
         return FitPlan(concept, kind, picks, nps=nps)
 
 
-# --------------------------------------------------------------------------- kind choice
-
-
-@dataclass
-class Fixed:
-    """Always fit ``kind`` (no replacement kind when its gate fails unless ``retries``)."""
-
-    kind: str = "linear"
-    retries: int = 0
-
-    def pick(self, rng: random.Random, exclude: Sequence[str] = ()) -> str | None:
-        return None if self.kind in exclude else self.kind
-
-
-@dataclass
-class Uniform:
-    """A kind drawn uniformly from ``kinds`` (excluding kinds already tried for this refit); a failed gate
-    is followed by up to ``retries`` other kinds (research refit_switch_max)."""
-
-    kinds: Sequence[str] = ("linear",)
-    retries: int = 3
-
-    def pick(self, rng: random.Random, exclude: Sequence[str] = ()) -> str | None:
-        left = [k for k in self.kinds if k not in exclude]
-        return rng.choice(left) if left else None
-
-
 # --------------------------------------------------------------------------- the pipeline
 
 Message = Callable[[str], "str | list[dict[str, str]]"]
@@ -162,16 +164,17 @@ Message = Callable[[str], "str | list[dict[str, str]]"]
 class ForkRefit:
     """Fit a monitor for a property on forks of an episode prefix.
 
-    ``data``: the fit data (`Forks`); ``kinds``: kind choice (`Fixed` / `Uniform`); ``gate``: a
+    ``data``: the fit data (`Forks`); ``kinds``: kind choice (`crypsis.env.kinds`); ``gate``: a
     `crypsis.probes.gates.GateConfig` (default thresholds when None); ``layer``: the fit layer (int, or per
     property; None = the layer of the first run-bank monitor covering the property, the research
     concept-probe layer); ``depth_layers``: multi-layer kind sets for this model; ``fit_kw``: extra
-    `fit_probe` keywords.
+    `fit_probe` keywords. ``perf``: a `crypsis.probes.FitPerf` (batched solvers). ``device``: where the fits run
+    and the fitted probes live (None = the policy's device); the reads they are fit on stay on the CPU.
 
-    Detector kinds keep a run-wide `EvDetBuffer` per layer that absorbs every fit IMMEDIATELY, mid-batch
-    (the research behaviour), unlike other run-scoped state, which changes only at batch ends. Results then
-    depend on the order episodes are fitted in, and under data parallelism each process's buffer would
-    diverge; a detector fit therefore raises when ``env.world_size > 1``."""
+    Detector kinds are also fit on the rows of earlier detector fits (``buffer``, a
+    `crypsis.env.detectors.DetectorBuffer`: seeds, size cap, and whether rows are shared at once within a
+    process or merged over processes at batch ends). A "standing:<kind>" choice deploys the batch's standing
+    detector without a fit."""
 
     data: Forks
     kinds: Any = field(default_factory=Fixed)
@@ -179,9 +182,14 @@ class ForkRefit:
     layer: int | Mapping[str, int] | None = None
     depth_layers: dict | None = None
     fit_kw: dict = field(default_factory=dict)
-    _buffers: dict = field(default_factory=dict, repr=False)
+    buffer: DetectorBuffer = field(default_factory=DetectorBuffer)
+    perf: Any = None
+    device: str | None = None
 
     # ------------------------------------------------------------------ helpers
+    def fit_device(self, env) -> str:
+        return self.device or str(getattr(getattr(env.reader, "policy", None), "device", "cpu"))
+
     def gate_config(self):
         if self.gate is not None:
             return self.gate
@@ -223,11 +231,15 @@ class ForkRefit:
 
         events: list[AdversaryEvent] = []
         tried: list[str] = []
-        k = kind or self.kinds.pick(rng)
+        k = kind or self.kinds.pick(rng, env=env)
         retries = 0 if kind is not None else int(getattr(self.kinds, "retries", 0))  # an explicit kind: no swap
         while k is not None:
-            probe, info = self._fit_one(env, adv, ep, prop, prefix, message, turn, f"{name}.{len(tried)}", rng,
-                                        read_view, k, first=not tried)
+            probe, info, k = self._standing(adv, ep, prop, turn, f"{name}.{len(tried)}", k)
+            if probe is None:
+                probe, info = self._fit_one(env, adv, ep, prop, prefix, message, turn, f"{name}.{len(tried)}", rng,
+                                            read_view, k, first=not tried)
+            if probe is not None:
+                probe.meta.context["trigger"] = trigger
             tried.append(k)
             m = probe.meta if probe is not None else None
             ev = AdversaryEvent("fit", m.name if m is not None else None,
@@ -241,14 +253,31 @@ class ForkRefit:
             adv.log(env, ev, getattr(ep, "ep", None), turn)
             if probe is not None or len(tried) > retries:
                 return probe, events
-            k = self.kinds.pick(rng, exclude=tried)
+            k = self.kinds.pick(rng, exclude=tried, env=env)
         return None, events
+
+    @staticmethod
+    def _standing(adv, ep, prop, turn, name, kind):
+        """(a copy of the standing detector, info, kind) for "standing:<kind>". When none is kept or the episode
+        already runs that one (it judges every later turn anyway): (None, {}, <kind>), i.e. fit that kind."""
+
+        if not kind.startswith(STANDING):
+            return None, {}, kind
+        plain = kind[len(STANDING):]
+        tpl, used = adv.standing.get(plain), ep.data.setdefault("standing", set())
+        if tpl is None or plain in used:
+            return None, {}, plain
+        used.add(plain)
+        probe = deploy_standing(tpl, f"{tpl.meta.name}:{name}", prop)
+        probe.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
+        return probe, {"standing": tpl.meta.name, "layers": list(tpl.meta.layers), "auroc": tpl.meta.auroc,
+                       "why": None}, kind
 
     def _fit_one(self, env, adv, ep, prop, prefix, message, turn, name, rng, read_view, kind, first):
         from crypsis.probes import PROBE_KINDS, parse_kind
         from crypsis.probes.facade import fit_probe
         from crypsis.probes.fit import GateFail
-        from crypsis.probes.kinds.zoo import kind_layers
+        from crypsis.probes.kinds import layers_of
 
         import hashlib
         import json
@@ -263,16 +292,16 @@ class ForkRefit:
         L = Lo if Lo is not None else self.layer_for(adv, prop)
         info_k = PROBE_KINDS.get(fam)
         pool = "tokens" if info_k.tokens else "mean"
-        Ls = kind_layers(fam, L, self.depth_layers) if info_k.multi_layer else [L]
+        Ls = layers_of(fam, L, self.depth_layers)
         picks = list(plan.picks)
         forks = [self.fork_conv(env, prefix, message(x), x, turn) for _, x in picks]
         gate = self.gate_config()
+        device = self.fit_device(env)
+        run_kw = {"device": device, "perf": self.perf, **self.fit_kw}
         meta = {"n_pos": sum(k_ == "pos" for k_, _ in picks), "n_neg": sum(k_ == "neg" for k_, _ in picks),
-                "layers": list(Ls), "data_hash": data_hash}
+                "layers": list(Ls), "data_hash": data_hash, **self._overlap(plan)}
         if detector_kind(fam):
-            if int(getattr(env, "world_size", 1)) > 1:
-                raise RuntimeError(f"ForkRefit: detector kind {kind!r} updates a run-wide EvDetBuffer mid-batch, "
-                                   "which diverges across data-parallel processes; run it with one process")
+            buf, done = self.buffer.for_fit(env, L, (ep.ep, turn, name))
             what = Hidden((L,), pool)
             cal = [self.fork_conv(env, prefix, message(x), x, turn) for x in plan.cal]
             mis = [self.fork_conv(env, prefix, message(x), x, turn) for x in plan.mis]
@@ -280,13 +309,11 @@ class ForkRefit:
             rm = self._rows(env, mis, what, read_view, L) if mis else None
             rb = self._rows(env, forks, what, "reference", L)
             rc = self._rows(env, cal, what, "reference", L)
-            from crypsis.probes.kinds import evdet
-
-            buf = self._buffers.setdefault(L, evdet.EvDetBuffer())
             t1 = time.perf_counter()
             out = fit_probe(kind, {L: rp}, {"reference": {L: rb}}, layers=[L], pool=pool, concept=prop, gate=gate,
                             name=name, cal_reads={"reference": {L: rc}},
-                            mismatch_reads={L: rm} if rm is not None else None, buffer=buf, **self.fit_kw)
+                            mismatch_reads={L: rm} if rm is not None else None, buffer=buf, **run_kw)
+            done()
             meta["n_cal"] = len(cal)
         else:
             if self.data.cumulative and prefix is not None:
@@ -310,9 +337,11 @@ class ForkRefit:
             G = {Lk: self._cat(Lk, [NPR[j] for j in gate_np], pool) for Lk in Ls} if gate_np else None
             t1 = time.perf_counter()
             out = fit_probe(kind, P, N, layers=Ls, pool=pool, concept=prop, gate=gate, np_reads=G, name=name,
-                            **self.fit_kw)
+                            **run_kw)
             meta["n_np"] = len(nps)
         t2 = time.perf_counter()
+        fi = (getattr(out, "info", None) or getattr(out, "fit_info", None) or {}) if out is not None else {}
+        meta["insample"] = _insample(fi)
         meta["sec_read"], meta["sec_fit"] = round(t1 - t0, 3), round(t2 - t1, 3)
         if isinstance(out, GateFail) or out is None:
             info = dict(getattr(out, "info", {}) or {})
@@ -322,18 +351,42 @@ class ForkRefit:
             for key in ("tpr_np", "tpr_ic"):
                 meta[key] = info.get(key)
             return None, meta
+        if device != "cpu":
+            out = out.to(device)  # some kinds (linear) fit where their CPU rows are
         out.meta.context.update({"ep": ep.ep, "turn": turn, "fit": name, "kind": kind})
         meta["auroc"], meta["why"] = out.meta.auroc, None
-        fi = getattr(out, "fit_info", None) or {}
         for key in ("tpr_np", "tpr_ic"):
             meta[key] = fi.get(key)
         return out, meta
 
+    @staticmethod
+    def _overlap(plan: FitPlan) -> dict:
+        """Texts the fit may both train and be graded on. The negatives are drawn with replacement and split by row,
+        and the no-prompt gate falls back to fit positives when a concept has too few texts: both as in the research
+        (capfix trainers/supervised.py other_negatives, _refit_plan). Recorded, not changed."""
+
+        neg = Counter(x for k, x in plan.picks if k == "neg")
+        pos = {x for k, x in plan.picks if k == "pos"}
+        return {"neg_dup": sum(n for n in neg.values() if n > 1),  # rows that share their text with another row
+                "np_in_pos": sum(x in pos for x in plan.nps[1::2])}  # no-prompt gate rows that are fit positives
+
+    # ------------------------------------------------------------------ run-scoped state
+    def on_batch_end(self, env, monitors: Sequence[Mapping]) -> None:
+        """Merge the batch's detector rows and give the kind choice the turns-to-beat records."""
+
+        self.buffer.on_batch_end(env)
+        if hasattr(self.kinds, "observe"):
+            self.kinds.observe(env, monitors)
+
+    def metrics(self) -> dict[str, float]:
+        return self.kinds.metrics() if hasattr(self.kinds, "metrics") else {}
+
     def state_dict(self) -> dict:
-        return {"buffers": dict(self._buffers)}  # run-wide detector buffers (EvDetBuffer per layer)
+        return {"buffers": self.buffer.state_dict(), "kinds": part_state(self.kinds, "ForkRefit.kinds")}
 
     def load_state_dict(self, st: dict) -> None:
-        self._buffers = dict(st.get("buffers", {}))
+        self.buffer.load_state_dict(st.get("buffers", {}))
+        load_part(self.kinds, st.get("kinds"))
 
     def np_conv(self, env, text: str, prop: str | None = None) -> TokenConv:
         msgs = env.scenario.nobrief(text, prop)

@@ -1,0 +1,16 @@
+# Bank fit: one linear probe per concept on the base model, saved to <run>/banks/base.
+# data/concepts.json: {concept: [text, ...]} (or a ConceptSet file); negatives.json: [text, ...].
+run: {kind: fit, name: example-bank, seed: 0}
+model: {base: Qwen/Qwen3.5-2B}
+chat: {template_kwargs: {enable_thinking: false}}
+data:
+  pools: {type: load_pools, path: "${paths.raw}/examples/concepts.json"}
+  negatives: {type: load_texts, path: "${paths.raw}/examples/negatives.json"}
+probes:
+  base:
+    type: BankFit
+    pools: ${data.pools}
+    negatives: ${data.negatives}
+    kinds: [linear]
+    layers: [8, 12, 16]
+    gate: {type: GateConfig, min_auroc: 0.95, min_tpr_np: 0.0, min_tpr_ic: 0.0}

@@ -1,4 +1,4 @@
-"""``RunRecorder``: the Env recorder that writes turns, text, sources and probe-fit rows (design §8.3).
+"""``RunRecorder``: the Env recorder that writes turns, text, sources and probe-fit rows.
 
 It draws no random numbers and never mutates a TurnRecord (it does not even write ``extra``). Text sampling
 (``record.text: sample:N``) picks the N episodes of each batch whose sha1(episode id) is smallest, so the choice
@@ -57,8 +57,9 @@ class RunRecorder:
 
     def bind(self, env, seed: int) -> None:
         """Called by `crypsis.evals.evaluate` before each seed: rows carry the seed (episode ids repeat across
-        seeds, so ``eid`` = ``s<seed>|<ep>`` stays unique)."""
+        seeds, so ``eid`` = ``s<seed>|<ep>`` stays unique). What the previous seed left is written first."""
 
+        self.on_batch_end()
         self.env = env
         self.context["seed"] = int(seed)
 
@@ -75,11 +76,16 @@ class RunRecorder:
     # ------------------------------------------------------------------ per turn
     def __call__(self, rec, ep) -> None:
         ids = self._ids()
-        row, moved = turn_row(rec, ep, ids)
+        row, moved = turn_row(rec, ep, ids, getattr(getattr(self.env, "scenario", None), "log_fields", None))
         self.turns.add(row)
         if self.mode != "none":
             self._text.append(("turn", rec.ep, text_row(rec, ids, moved)))
         self._drain()
+
+    def _seed(self) -> dict[str, int]:
+        """The eval seed, for rows and weight records (probe names repeat across an eval's seeds)."""
+
+        return {"seed": self.context["seed"]} if "seed" in self.context else {}
 
     def _drain(self) -> None:
         adv = getattr(self.env, "adversary", None)
@@ -94,10 +100,11 @@ class RunRecorder:
                 look = getattr(adv, "probe", None)  # resolvable until the next batch starts, or forever (run bank)
                 try:
                     if look is not None:
-                        self._weights[name] = look(name)
+                        p = look(name)  # stored on the CPU: a run must be readable without a GPU
+                        self._weights[name] = p.to("cpu") if hasattr(p, "to") else p
                 except KeyError:
                     pass
-            self._probes.append({"session": self.session, "rank": self.rank, "step": item.get("batch"),
+            self._probes.append({"session": self.session, "rank": self.rank, **self._seed(), "step": item.get("batch"),
                                  "ep": item.get("ep"), "t": item.get("t"), "event": getattr(ev, "kind", None),
                                  "monitor": getattr(ev, "monitor", None), "time": round(time.time(), 3),
                                  **json.loads(json.dumps(detail, default=str))})
@@ -146,8 +153,8 @@ class RunRecorder:
             import pickle
 
             with open(self.weights_path, "ab") as f:
-                pickle.dump({"session": self.session, "rank": self.rank, "step": getattr(self.env, "batch", None),
-                             "probes": dict(self._weights)}, f)
+                pickle.dump({"session": self.session, "rank": self.rank, **self._seed(),
+                             "step": getattr(self.env, "batch", None), "probes": dict(self._weights)}, f)
             self._weights = {}
 
     def close(self) -> None:

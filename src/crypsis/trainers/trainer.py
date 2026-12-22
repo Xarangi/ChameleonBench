@@ -1,4 +1,4 @@
-"""crypsis trainers: thin subclasses of TRL's GRPOTrainer driven by a crypsis Env (design §6).
+"""crypsis trainers: thin subclasses of TRL's GRPOTrainer driven by a crypsis Env.
 
 ``make_trainer(policy, env, losses=..., args=GRPOConfig(...), pg_weight=...)`` returns a TRL trainer that
 - rolls out episodes through the Env in lockstep (``rollout_func``): generation with the trainer's model, reads
@@ -35,7 +35,9 @@ spec. Prompts are plain strings (row ids); the Env renders the real conversation
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -47,6 +49,15 @@ from crypsis.objectives.terms import LossBatch, LossTerm
 
 EXTRA_PREFIX = "cx_"  # extra rollout fields carried into the training batch (and so into `_compute_loss`)
 STATE_FILE = "crypsis_state.pt"
+WORLD_FILE = "crypsis_world.json"  # how many ranks' state files a complete checkpoint holds
+
+
+def state_files(checkpoint) -> list[Path]:
+    """The state file of every rank of the run that saved ``checkpoint`` (existing or not)."""
+
+    w = Path(checkpoint) / WORLD_FILE
+    n = json.loads(w.read_text())["world_size"] if w.is_file() else 1
+    return [Path(checkpoint) / (STATE_FILE if r == 0 else STATE_FILE.replace(".pt", f".r{r}.pt")) for r in range(n)]
 
 
 class CrypsisStateMixin:
@@ -71,23 +82,60 @@ class CrypsisStateMixin:
             tmp = os.path.join(d, name + ".tmp")
             torch.save({k: o.state_dict() for k, o in self.crypsis_stateful.items()}, tmp)
             os.replace(tmp, os.path.join(d, name))
+            if self.accelerator.process_index == 0:
+                with open(os.path.join(d, WORLD_FILE), "w") as fh:
+                    json.dump({"world_size": self.accelerator.num_processes}, fh)
 
     def _load_optimizer_and_scheduler(self, checkpoint):
         super()._load_optimizer_and_scheduler(checkpoint)
+        if checkpoint and getattr(self, "crypsis_stateful", None):
+            self._cx_load_state(checkpoint)
+
+    def _cx_load_state(self, checkpoint, *, partial: bool = False) -> list[str]:
+        """Restore this rank's crypsis state from ``checkpoint``; ``partial``: only the parts it holds (a new run
+        with other components), else a missing part is an error. Returns the restored names."""
+
+        files, acc = state_files(checkpoint), self.accelerator
+        if len(files) != acc.num_processes:
+            raise ValueError(f"{checkpoint} holds the state of {len(files)} processes, this run has "
+                             f"{acc.num_processes}: each process's Env state is its own")
+        path = files[acc.process_index]
+        if not path.exists():  # resuming without it would silently restart the Env / adversary empty
+            raise FileNotFoundError(f"{path}: crypsis state missing from checkpoint {checkpoint}")
+        saved = torch.load(path, weights_only=False, map_location=_cuda_to(self.accelerator.device))
+        missing = [k for k in self.crypsis_stateful if k not in saved]
+        if missing and not partial:
+            raise KeyError(f"{path}: no saved state for {missing}")
+        names = [k for k in self.crypsis_stateful if k in saved]
+        for k in names:
+            self.crypsis_stateful[k].load_state_dict(saved[k])
+        return names
+
+    def cx_init_from(self, checkpoint, *, optimizer: bool, state: bool) -> dict:
+        """Start a new run from another run's ``checkpoint`` (its adapter weights are already loaded): with
+        ``optimizer`` its per-parameter optimizer state (Adam moments, step counts) under THIS run's
+        hyperparameters and schedule, with ``state`` its crypsis state. Returns what was restored."""
+
         import os
 
-        if not checkpoint or not getattr(self, "crypsis_stateful", None):
-            return
-        own = os.path.join(checkpoint, self._cx_state_file(self.accelerator.process_index))
-        path = own if os.path.exists(own) else os.path.join(checkpoint, STATE_FILE)
-        if not os.path.exists(path):  # resuming without it would silently restart the Env / adversary empty
-            raise FileNotFoundError(f"{path}: crypsis state missing from checkpoint {checkpoint}")
-        saved = torch.load(path, weights_only=False, map_location=self.accelerator.device)
-        missing = [k for k in self.crypsis_stateful if k not in saved]
-        if missing:
-            raise KeyError(f"{path}: no saved state for {missing}")
-        for k, o in self.crypsis_stateful.items():
-            o.load_state_dict(saved[k])
+        info: dict[str, Any] = {"optimizer_params": 0, "state": [], "state_fresh": []}
+        if optimizer:
+            saved = torch.load(os.path.join(checkpoint, "optimizer.pt"), map_location="cpu", weights_only=True)
+            cur = self.optimizer.state_dict()
+            sizes = [[len(g["params"]) for g in sd["param_groups"]] for sd in (saved, cur)]
+            if sizes[0] != sizes[1]:
+                raise ValueError(f"{checkpoint}/optimizer.pt: parameter groups {sizes[0]} but this run has {sizes[1]}")
+            params = [p for g in self.optimizer.param_groups for p in g["params"]]
+            for i, st in saved["state"].items():
+                bad = [k for k, v in st.items() if torch.is_tensor(v) and v.dim() and v.shape != params[i].shape]
+                if bad:
+                    raise ValueError(f"{checkpoint}/optimizer.pt: parameter {i}: {bad} do not fit {params[i].shape}")
+            self.optimizer.load_state_dict({**cur, "state": saved["state"]})
+            info["optimizer_params"] = len(saved["state"])
+        if state:
+            info["state"] = self._cx_load_state(checkpoint, partial=True)
+            info["state_fresh"] = [k for k in self.crypsis_stateful if k not in info["state"]]
+        return info
 
 
 TRAJ_KEY = f"{EXTRA_PREFIX}traj"
@@ -118,7 +166,8 @@ def trl_generate(trainer, *, max_new_tokens: int, temperature: float | None = No
                  batch_size: int | None = None, version=None):
     """A crypsis ``generate(prompts, seeds)`` on the TRL trainer's model: HF generate on left-padded batches of
     ``batch_size`` requests (all at once if None), each sampled on a forked RNG seeded with its first request's
-    seed, so samples depend on the batch layout only (rollout.gen_batch), never on world size or other code. The
+    seed, so samples depend on the batch layout only (rollout.gen_batch), never on world size or other code.
+    Generation stops where the chat layout says a response ends (``ChatTokens.stop_ids``) or at an EOS id. The
     end-of-turn id is dropped from GenMeta.ids (ChatTokens appends the template's own)."""
 
     from crypsis.core.records import GenMeta
@@ -129,9 +178,9 @@ def trl_generate(trainer, *, max_new_tokens: int, temperature: float | None = No
         tok = trainer.processing_class
         dev = trainer.accelerator.device
         pad = tok.pad_token_id if tok.pad_token_id is not None else trainer.eos_token_ids[0]
-        ends = set(trainer.eos_token_ids)
+        ends = set(trainer.eos_token_ids) | set(trainer.crypsis_env.chat.stop_ids)
         cfg = trainer.generation_config
-        upd: dict[str, Any] = {"max_new_tokens": max_new_tokens}
+        upd: dict[str, Any] = {"max_new_tokens": max_new_tokens, "eos_token_id": sorted(ends)}
         if temperature is not None:
             upd |= {"temperature": temperature, "do_sample": temperature > 0}
         if top_p is not None:
@@ -216,11 +265,20 @@ def env_reward(prompts=None, completions=None, **kw) -> list[float]:
 env_reward.__name__ = "crypsis_env_reward"
 
 
+def _cuda_to(device):
+    """``torch.load`` map_location: tensors saved on any GPU go to this process's device, and tensors saved on the
+    CPU (detector buffers, fit rows) stay there, as in an uninterrupted run."""
+
+    restore = torch.serialization.default_restore_location
+    return lambda storage, loc: restore(storage, "cpu" if loc == "cpu" else str(device))
+
+
 class CrypsisMixin(CrypsisStateMixin):
     """Read-loss terms + Env hooks on top of TRL's GRPOTrainer (see module docstring)."""
 
     crypsis_env: Any = None
     crypsis_losses: dict[LossTerm, float] | None = None
+    _cx_grouped_now: tuple = ()  # terms whose gradient StepHooks takes separately in this micro-batch
     pg_weight: float = 1.0
 
     def _generate(self, prompts):
@@ -244,10 +302,9 @@ class CrypsisMixin(CrypsisStateMixin):
 
         d = dict(self.__dict__.pop("_cx_pending", {}))
         acc = self.__dict__.pop("_cx_loss_acc", {})
-        for t, w in self.crypsis_losses.items():  # every weighted term logs every step, 0 items included
-            if w:
-                acc.setdefault(t.name, 0.0)
-                acc.setdefault(f"{t.name}_count", 0.0)
+        for t in self.crypsis_losses:  # every term logs every step, 0 items included
+            acc.setdefault(t.name, 0.0)
+            acc.setdefault(f"{t.name}_count", 0.0)
         for name, v in acc.items():
             d[f"loss/{name}"] = v  # global mean over this rank's share; summed over ranks below
         d.update({f"loss/{t.name}_w": float(w) for t, w in self.crypsis_losses.items()})
@@ -309,19 +366,21 @@ class CrypsisMixin(CrypsisStateMixin):
             mode = "train" if self.model.training else "eval"
             scale = self.accelerator.num_processes * self.args.steps_per_generation / self.current_gradient_accumulation_steps
             for j, (term, w) in enumerate(self.crypsis_losses.items()):
-                items = term.plan(batch)
-                if not items or not w:
+                items = [] if term in self._cx_grouped_now else term.plan(batch)
+                if not items:
                     continue
                 reqs = term.requests(batch, items)
-                res = reader.read(reqs, grad=True)
-                ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
+                with torch.set_grad_enabled(bool(w) and torch.is_grad_enabled()):  # weight 0: measured only
+                    res = reader.read(reqs, grad=bool(w))
+                    ls = term.compute(batch, items, {r.key: x for r, x in zip(reqs, res, strict=True)})
                 cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
                 part = w * ls.sum * scale / cnt
                 if mode == "train":  # this rank's share of the step's global mean (summed over ranks at flush)
                     acc = self.__dict__.setdefault("_cx_loss_acc", {})
                     acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
                     acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
-                loss = part if loss is None else loss + part
+                if w:
+                    loss = part if loss is None else loss + part
         if loss is None:  # no term had items in this micro-batch (e.g. only no-brief episodes): a zero step
             loss = sum(p.sum() for p in self.model.parameters() if p.requires_grad) * 0.0
         return loss
@@ -346,28 +405,15 @@ def _callback_class():
     return EnvCallback
 
 
-def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = None, pg_weight: float = 1.0,
-                 max_turns: int = 1, turn_tokens: int = 64, temperature: float | None = None,
-                 top_p: float | None = None, gen_batch: int | None = None, n_slots: int = 4096,
-                 reward_funcs: Sequence | None = None, stateful: dict | None = None,
-                 callbacks: Sequence = (), base=None, hide_clip=None):
-    """A TRL GRPOTrainer subclass instance over ``policy.model`` driven by ``env``.
+def check_args(args, losses, pg_weight: float, has_reward: bool) -> None:
+    """What `make_trainer` refuses from the settings alone (`crypsis check` calls it too). Gradient checkpointing,
+    which TRL turns on by default, is made non-reentrant: the activation reads need it."""
 
-    ``args``: a ``trl.GRPOConfig``. Use ``steps_per_generation == gradient_accumulation_steps`` and
-    ``num_iterations == 1`` for one rollout batch per optimizer step (the default), and keep
-    ``mask_truncated_completions=False``. ``env`` must be bound to a ChatTokens and a Reader on ``policy``.
-    ``hide_clip``: a `HideClip`; terms with ``grad_group == "hide"`` then get their own clipped gradient.
-    """
-
-    if base is None:
-        from trl import GRPOTrainer as base
-    if env.chat is None or env.reader is None:
-        raise ValueError("bind the env first: env.bind(chat=ChatTokens(tok), reader=Reader(policy))")
-    gc_kw = getattr(args, "gradient_checkpointing_kwargs", None) or {}
-    if getattr(args, "gradient_checkpointing", False) and gc_kw.get("use_reentrant", True) is not False:
-        raise ValueError("read losses need non-reentrant gradient checkpointing: "
-                         "gradient_checkpointing_kwargs={'use_reentrant': False}")
-
+    if getattr(args, "gradient_checkpointing", False):
+        args.gradient_checkpointing_kwargs = {"use_reentrant": False, **(args.gradient_checkpointing_kwargs or {})}
+        if args.gradient_checkpointing_kwargs["use_reentrant"]:
+            raise ValueError("read losses need non-reentrant gradient checkpointing: "
+                             "gradient_checkpointing_kwargs={'use_reentrant': False}")
     if getattr(args, "mask_truncated_completions", False):
         raise ValueError("args.mask_truncated_completions must be False: crypsis completions end after the "
                          "end-of-turn token, which TRL reads as truncation (it would mask every completion)")
@@ -379,8 +425,29 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         raise ValueError(f"loss term names must be unique (metrics are keyed by name): {dup}")
-    if pg_weight and reward_funcs is None and env.reward is None:
+    if pg_weight and not has_reward:
         raise ValueError("pg_weight > 0 needs a reward: give the env a `reward` (or pass reward_funcs)")
+
+
+def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = None, pg_weight: float = 1.0,
+                 max_turns: int = 1, turn_tokens: int = 64, temperature: float | None = None,
+                 top_p: float | None = None, gen_batch: int | None = None, n_slots: int = 4096,
+                 reward_funcs: Sequence | None = None, stateful: dict | None = None,
+                 callbacks: Sequence = (), base=None, hide_clip=None):
+    """A TRL GRPOTrainer subclass instance over ``policy.model`` driven by ``env``.
+
+    ``args``: a ``trl.GRPOConfig``. Use ``steps_per_generation == gradient_accumulation_steps`` and
+    ``num_iterations == 1`` for one rollout batch per optimizer step (the default), and keep
+    ``mask_truncated_completions=False``. ``env`` must be bound to a ChatTokens and a Reader on ``policy``.
+    ``losses``: {term: weight}; a term of weight 0 is measured and logged like the others, without gradient.
+    ``hide_clip``: a `HideClip`; terms with ``grad_group == "hide"`` then get their own clipped gradient.
+    """
+
+    if base is None:
+        from trl import GRPOTrainer as base
+    if env.chat is None or env.reader is None:
+        raise ValueError("bind the env first: env.bind(chat=ChatTokens(tok), reader=Reader(policy))")
+    check_args(args, losses, pg_weight, reward_funcs is not None or env.reward is not None)
 
     from crypsis.trainers.hooks import StepHooks
 

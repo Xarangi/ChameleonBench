@@ -224,3 +224,56 @@ def test_capture_grads_identical_with_gradient_checkpointing():
     assert any(g.abs().sum() > 0 for g in g_off.values())
     assert all(len(b._forward_hooks) == 0 for b in pol.layers)  # hooks removed on exit (no
     # output_hidden_states call on this model, so no transformers hooks either)
+
+
+# ------------------------------------------------------------------------------------------ shared prefixes
+
+
+def _hybrid(tok):
+    from .test_models_equiv import _tiny
+
+    return _tiny("qwen", tok)
+
+
+@pytest.mark.parametrize("arch", ["llama", "qwen3.5"])
+@pytest.mark.parametrize("view", ["current", "reference"])
+def test_shared_prefix_equals_plain_read(pol, arch, view):
+    """Two families of forks, an unrelated row, a row too short to share and different spans / layers / pools."""
+
+    p = pol if arch == "llama" else Policy(_hybrid(pol.tokenizer), pol.tokenizer)
+    g = torch.Generator().manual_seed(3)
+
+    def toks(n):
+        return tuple(torch.randint(1000, 5000, (n,), generator=g).tolist())
+
+    a, b = toks(90), toks(120)
+    rows = [a + toks(n) for n in (12, 5, 20, 9, 7)] + [b + toks(n) for n in (30, 4)] + [toks(100), a[:70]]
+    reqs = []
+    for i, ids in enumerate(rows):
+        s = {0: 90, 1: 90}.get(i // 5, 0) if i < 5 else 120 if i < 7 else 10
+        reqs.append(ReadRequest(ids, (s, len(ids) - 1), Hidden((1, 3), "tokens" if i % 2 else "mean"), view, key=i))
+    reqs.append(ReadRequest(rows[0], (95, 100), Hidden((2,), "max"), view, key="again"))
+    seen = []
+    h = p.model.get_input_embeddings().register_forward_hook(lambda m, i, o: seen.append(o.shape[0] * o.shape[1]))
+    try:
+        plain = Reader(p, batch_size=3, share_prefix=False).read(reqs)
+        n_plain, seen[:] = sum(seen), []
+        fast = Reader(p, batch_size=3).read(reqs)
+    finally:
+        h.remove()
+    assert sum(seen) < 0.6 * n_plain  # the common parts ran once
+    for x, y in zip(fast, plain, strict=True):
+        assert_same(x, y)
+
+
+def test_shared_prefix_not_used_with_grad_or_in_train_mode(pol):
+    a = tuple(range(1000, 1100))
+    reqs = [ReadRequest(a + (i,), (99, 101), Hidden((1,), "mean"), key=i) for i in (5, 6)]
+    r = Reader(pol)
+    r._run_prefix = None  # calling it would raise
+    r.read(reqs, grad=True)
+    pol.model.train()
+    try:
+        r.read(reqs)
+    finally:
+        pol.model.eval()

@@ -1,4 +1,4 @@
-"""Research prompt formats as data (design v6 §3.3; detrace ``tica/level1.py``, ``tica/episodes.py``,
+"""Research prompt formats as data (detrace ``tica/level1.py``, ``tica/episodes.py``,
 ``tica/answer_format.py``): the monitor brief, the result line, the notices and the request text, for the
 four research layouts.
 
@@ -155,10 +155,9 @@ def display(probe: Any, raw: float) -> float:
         return float(f(raw))
     mon = getattr(probe, "monitor", None)
     if mon is not None and hasattr(mon, "normalize"):
-        import torch
-
-        x = torch.tensor([float(raw)])
-        return float(mon.normalize(x, [probe.meta.concept]).reshape(-1)[0])
+        cs = [probe.meta.concept]
+        x = mon.thresholds(cs).float().new_tensor([float(raw)])  # on the monitor's device
+        return float(mon.normalize(x, cs).reshape(-1)[0])
     return float(raw)
 
 

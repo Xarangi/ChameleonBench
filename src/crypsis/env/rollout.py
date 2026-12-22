@@ -1,4 +1,4 @@
-"""The lockstep rollout driver used by crypsis trainers and races (design v6 §3.1).
+"""The lockstep rollout driver used by crypsis trainers and races.
 
 ``rollout(env, specs, generate)`` resets every episode, then repeatedly generates the next assistant turn for
 all active episodes in one call and steps them together. ``generate(prompts, seeds) -> [(GenMeta, text)]``
@@ -7,7 +7,7 @@ is any generator: `hf_generate` here, or the trainer's own (TRL / vLLM).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 import torch
 
@@ -53,14 +53,19 @@ def rollout(env, specs: Sequence[EpisodeSpec], generate: Generate | None = None,
 
 
 def hf_generate(policy, max_new_tokens: int, *, temperature: float = 0.0, top_p: float = 1.0,
-                batch_size: int | None = None, version: Callable[[], int] | None = None) -> Generate:
-    """Generation on the policy's HF model (left-padded batches, input order). Greedy at temperature 0.
+                batch_size: int | None = None, version: Callable[[], int] | None = None,
+                stop_ids: Collection[int] | None = None) -> Generate:
+    """Generation on the policy's HF model (left-padded batches, input order). Greedy at temperature 0. Stops at
+    ``stop_ids`` (default: those of ``policy.chat_tokens``, i.e. chat.stop_ids and the template's end of turn) and
+    at the policy's EOS ids.
     Sampling runs on a forked torch RNG seeded with the first request's seed of each generation batch (the
     global RNG is untouched); outputs therefore depend on the batch layout, which ``batch_size`` fixes (a
     hashed config field, rollout.gen_batch)."""
 
     model, tok = policy.model, policy.tokenizer
-    ends = sorted(policy.eos_ids)
+    if stop_ids is None:
+        stop_ids = getattr(getattr(policy, "chat_tokens", None), "stop_ids", ())
+    ends = sorted({*policy.eos_ids, *stop_ids})
     pad = tok.pad_token_id if tok.pad_token_id is not None else ends[0]
     bs = batch_size or policy.batch_size
     ver = version or (lambda: policy.weights_version)

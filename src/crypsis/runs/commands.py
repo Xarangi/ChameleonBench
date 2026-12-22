@@ -1,4 +1,4 @@
-"""The ``crypsis runs`` commands as functions (design §8.2): ls, show, diff, mirror. No index file: ``ls`` scans
+"""The ``crypsis runs`` commands as functions: ls, show, diff, mirror. No index file: ``ls`` scans
 the manifests under a root."""
 
 from __future__ import annotations

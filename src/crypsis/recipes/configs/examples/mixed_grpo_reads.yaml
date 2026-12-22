@@ -1,0 +1,13 @@
+# Single turn, GRPO plus read losses on the same sampled answers: the policy gradient carries correctness, the
+# differentiable probe terms carry evasion, and KL to the base model limits drift.
+base: single_turn_grpo.yaml
+run: {name: example-mixed}
+env:
+  scenario: {brief: {on: 0.7, off: 0.3}}
+  reward: {terms: {~evade: null}}
+objective:
+  losses:
+    hide: {weight: 0.5, term: {type: Hide}}
+    match: {weight: 0.5, term: {type: Match}}
+    kl: {weight: 0.1, term: {type: KL, topk: 64}}
+  pg_weight: 1.0

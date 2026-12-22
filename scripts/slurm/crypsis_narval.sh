@@ -24,7 +24,7 @@ cd $M/ChameleonBench-lib
 export PYTHONPATH="src:$L/testdeps" PYTHONDONTWRITEBYTECODE=1
 export HF_HOME=$M/hf HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 WANDB_MODE=disabled
 export CRYPSIS_RAW=$M/next_chameleons_raw_cache CRYPSIS_ARTIFACTS=$M/next_chameleons_artifacts
-export CRYPSIS_RUNS=$M/crypsis/runs CRYPSIS_HF_CACHE=$M/hf
+export CRYPSIS_RUNS=$M/crypsis/runs CRYPSIS_HF_CACHE=$M/hf CRYPSIS_HF_HUB=$M/hf/hub
 export XDG_CACHE_HOME=$L/.cache TRITON_CACHE_DIR=$L/triton TORCHINDUCTOR_CACHE_DIR=$L/inductor CUDA_CACHE_PATH=$L/.nv
 export HOME=$L/home TMPDIR=$L
 mkdir -p "$HOME" "$XDG_CACHE_HOME"

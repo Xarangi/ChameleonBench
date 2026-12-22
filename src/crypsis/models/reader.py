@@ -1,4 +1,4 @@
-"""The Reader: the one way to touch activations or logits (design v5 §0.1 item 1, §4.3).
+"""The Reader: the one way to touch activations or logits.
 
 ``Reader(policy).read(requests, grad)`` answers `ReadRequest`s (Hidden / Logprobs / Logits over a token span of
 a token stream, under the current or the reference (adapter-off) view) with `ReadResult`s, in request order.
@@ -23,12 +23,17 @@ grad passes unless ``fla_grad`` is on (`crypsis.models.policy.configure_linear_a
 and a grad=False read of the same request differ at kernel-rounding level (e.g. a KL between a no-grad
 reference read and a grad policy read is not exactly 0 at initialisation).
 
-Not handled: models that scale logits by other config fields (e.g. Cohere ``logit_scale``); KV reuse across
-turns (a later speed path behind the same equality tests).
+Shared prefixes: no-grad Hidden reads of token streams that begin alike (the forks of a refit: one conversation,
+many answers) run the common part once and only the rest of each row against copies of its cache. Equal to the plain
+read up to kernel rounding; ``share_prefix=False`` turns it off.
+
+Not handled: models that scale logits by other config fields (e.g. Cohere ``logit_scale``); cache reuse from one
+turn's read to the next.
 """
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
@@ -107,19 +112,36 @@ def _pool(h: torch.Tensor, pool: str) -> torch.Tensor:
     raise ValueError(f"unknown pool {pool!r}")
 
 
+def common_prefix(a: tuple, b: tuple, limit: int) -> int:
+    """Length of the common prefix of two token streams, at most ``limit``."""
+
+    lo, hi = 0, min(len(a), len(b), limit)
+    while lo < hi:  # slice comparisons run in C: a bisection beats a Python loop over thousands of tokens
+        mid = (lo + hi + 1) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 class Reader:
     """Reads a Policy's activations / log-probs over token spans.
 
     batch_size: distinct (ids, view) rows per forward. version: callable giving the weight version stamped
     on results (default: ``policy.weights_version``). lm_chunk: positions per chunk of the Logprobs head.
+    share_prefix: run a prefix shared by no-grad Hidden reads once (module docstring); min_prefix: the shortest
+    one worth it.
     """
 
     def __init__(self, policy: Policy, *, batch_size: int = 8, version: Callable[[], int] | None = None,
-                 lm_chunk: int = 1024) -> None:
+                 lm_chunk: int = 1024, share_prefix: bool = True, min_prefix: int = 64) -> None:
         self.policy = policy
         self.batch_size = batch_size
         self.version = version or (lambda: policy.weights_version)
         self.lm_chunk = lm_chunk
+        self.share_prefix = share_prefix
+        self.min_prefix = min_prefix
 
     # ------------------------------------------------------------------------------ hooks
     @contextmanager
@@ -203,26 +225,86 @@ class Reader:
             groups.setdefault((tuple(r.ids), r.view), []).append(i)
         out: list[ReadResult | None] = [None] * len(requests)
         for view in ("current", "reference"):
-            keys = sorted((k for k in groups if k[1] == view), key=lambda k: -len(k[0]))
-            for a in range(0, len(keys), self.batch_size):
-                self._forward(view, [(k[0], groups[k]) for k in keys[a: a + self.batch_size]], requests,
-                              out, grad, version)
+            keys = [k for k in groups if k[1] == view]
+            # training mode: gradient checkpointing drops the cache, so nothing is shared there
+            if self.share_prefix and not grad and not self.policy.model.training:
+                for n, family in self._families(keys, groups, requests):
+                    cache = self._run_prefix(view, family[0][0][:n], family, groups, requests)
+                    if cache is None:
+                        continue
+                    self._batches(view, family, groups, requests, out, grad, version, n, cache)
+                    done = set(family)
+                    keys = [k for k in keys if k not in done]
+            self._batches(view, keys, groups, requests, out, grad, version)
         return out  # type: ignore[return-value]
 
+    def _batches(self, view, keys, groups, requests, out, grad, version, skip: int = 0, cache=None) -> None:
+        keys = sorted(keys, key=lambda k: -len(k[0]))
+        for a in range(0, len(keys), self.batch_size):
+            self._forward(view, [(k[0], groups[k]) for k in keys[a: a + self.batch_size]], requests, out, grad,
+                          version, skip, cache)
+
+    def _families(self, keys, groups, requests) -> list[tuple[int, list]]:
+        """(prefix length, keys) of the rows worth reading from a shared prefix: at least two rows whose common
+        part, ending before every span, is ``min_prefix`` tokens or more and at least half of each row."""
+
+        start = {}
+        for k in keys:
+            rs = [requests[i] for i in groups[k]]
+            if all(isinstance(r.what, Hidden) for r in rs):
+                start[k] = min(r.span[0] for r in rs)
+        out: list[tuple[int, list]] = []
+        fam: list = []
+        n = 0
+        for k in sorted(start):  # rows that begin alike are neighbours
+            m = common_prefix(fam[0][0], k[0], min(n, start[k])) if fam else 0
+            if fam and m >= self.min_prefix and 2 * m >= max(len(x[0]) for x in (*fam, k)):
+                fam.append(k)
+                n = m
+                continue
+            out.append((n, fam))
+            fam, n = [k], start[k]
+        out.append((n, fam))
+        return [(n, f) for n, f in out if len(f) > 1]
+
+    def _run_prefix(self, view, prefix, family, groups, requests):
+        """The cache after ``prefix`` (filled up to the deepest layer the family reads). None when it does not hold
+        the prefix length (e.g. only recurrent layers ran): the family is then read the plain way."""
+
+        from transformers import DynamicCache
+
+        pol = self.policy
+        stop = max(L for k in family for i in groups[k] for L in requests[i].what.layers)
+        cache = DynamicCache(config=pol.model.config)
+        with torch.no_grad(), (pol.reference() if view == "reference" else nullcontext()), \
+                self._hooks([stop], {}, stop=stop):
+            try:
+                pol.model(input_ids=torch.tensor([prefix], device=pol.device), past_key_values=cache, use_cache=True,
+                          logits_to_keep=1)
+            except _Stop:
+                pass
+        return cache if cache.get_seq_length() == len(prefix) else None
+
     def _forward(self, view: str, rows: list[tuple[tuple[int, ...], list[int]]], requests: list[ReadRequest],
-                 out: list, grad: bool, version: int) -> None:
+                 out: list, grad: bool, version: int, skip: int = 0, cache=None) -> None:
+        """One batch. ``skip`` > 0: ``cache`` (one row, left unchanged) already holds the first ``skip`` tokens of
+        every row."""
+
         pol = self.policy
         reqs = [(r, requests[i], i) for r, (_, idx) in enumerate(rows) for i in idx]
         layers = sorted({L for _, q, _ in reqs if isinstance(q.what, Hidden) for L in q.what.layers})
         need_head = any(not isinstance(q.what, Hidden) for _, q, _ in reqs)
-        T = max(len(ids) for ids, _ in rows)
+        T = max(len(ids) for ids, _ in rows) - skip
         pad = pol.tokenizer.pad_token_id or 0
         ids = torch.full((len(rows), T), pad, dtype=torch.long)
-        att = torch.zeros((len(rows), T), dtype=torch.long)
+        att = torch.zeros((len(rows), skip + T), dtype=torch.long)
         for r, (seq, _) in enumerate(rows):
-            ids[r, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            ids[r, : len(seq) - skip] = torch.tensor(seq[skip:], dtype=torch.long)
             att[r, : len(seq)] = 1
         ids, att = ids.to(pol.device), att.to(pol.device)
+        if cache is not None:
+            cache = copy.deepcopy(cache)
+            cache.reorder_cache(torch.zeros(len(rows), dtype=torch.long, device=pol.device))
         store: dict[int, torch.Tensor] = {}
         box: dict = {}
         # the reference (adapter-off) view has no trainable parameters, so it never keeps a graph: with gradient
@@ -233,14 +315,14 @@ class Reader:
                 self._hooks(layers, store, stop=None if need_head else max(layers)), \
                 (self._head_input(box) if need_head else nullcontext()) as head:
             try:
-                pol.model(input_ids=ids, attention_mask=att, use_cache=False,
+                pol.model(input_ids=ids, attention_mask=att, use_cache=cache is not None, past_key_values=cache,
                           logits_to_keep=0 if need_head else 1)
             except _Stop:
                 pass
             lp_reqs = []
             for r, q, i in reqs:
                 res = ReadResult(request=q, version=version)
-                s, e = q.span
+                s, e = q.span[0] - skip, q.span[1] - skip
                 if isinstance(q.what, Hidden):
                     res.hidden = {L: _pool(store[L][r, s:e].float(), q.what.pool) for L in q.what.layers}
                 elif isinstance(q.what, Logprobs):

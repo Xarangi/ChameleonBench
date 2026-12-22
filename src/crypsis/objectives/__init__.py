@@ -1,4 +1,4 @@
-"""crypsis.objectives: read-loss terms and the step-level loss assembly (design v5 §5).
+"""crypsis.objectives: read-loss terms and the step-level loss assembly.
 
 A new term subclasses `LossTerm` (plan -> requests -> compute; optional hooks documented there); sources
 (`Source`) give terms samples that are not the rollout's own turns; callbacks adapt weights between steps."""
@@ -20,6 +20,7 @@ from crypsis.objectives.sources import (
 from crypsis.objectives.terms import (
     KL,
     NLL,
+    ActMatch,
     Hide,
     Item,
     LossBatch,
@@ -32,7 +33,7 @@ from crypsis.objectives.terms import (
     turn_request,
 )
 
-__all__ = ["KL", "NLL", "Anchor", "AnchorKL", "CapAdapt", "CapForks", "CapHide", "CapKL", "CapLevels", "CapNLL",
+__all__ = ["KL", "NLL", "ActMatch", "Anchor", "AnchorKL", "CapAdapt", "CapForks", "CapHide", "CapKL", "CapLevels", "CapNLL",
            "CapSample", "Hide", "HideClip", "Item", "LossBatch", "LossTerm", "Match", "Source", "SourceItem",
            "StepCtx", "TICASchedule", "hide_per_target", "kl_mean", "lm_span", "nobrief_conv", "sources_of",
            "turn_request"]

@@ -166,7 +166,7 @@ def test_build_sharing_and_sections():
     assert hide.targets is b.targets and match.targets is b.targets  # one object per ${path}
     assert b.targets.anchors.panel is b.env.adversary.initial.first is b.get("env.adversary.initial.first")
     assert b.env.scenario.pools is b.data["pools"] and isinstance(b.data["pools"], Placeholder)
-    assert [type(t).__name__ for t in b.losses] == ["TICAHide", "TICAMatch"]  # zero weight dropped
+    assert [type(t).__name__ for t in b.losses] == ["TICAHide", "TICAMatch", "TICAMatch"]  # weight 0 is kept
     assert b.loss_table["off"][1] == 0.0 and b.pg_weight == 0.0 and isinstance(b.pg_weight, float)
     assert hide.retry_ladder == (2.0, 3.0)  # tuple field, floats
     assert b.env.adversary.refit[0].p == 1.0 and isinstance(b.env.adversary.refit[0].p, float)
@@ -175,7 +175,7 @@ def test_build_sharing_and_sections():
 
     assert b.env_seed == derive(1, "env") and b.env.streams.seed == b.env_seed
     assert (b.rollout.max_turns, b.record.text, b.record.mirror.wandb, b.perf.read_batch) == (None, "all", None, None)
-    assert b.trainer == {"backend": "trl.grpo", "args": {"learning_rate": 1e-5}}
+    assert b.trainer == {"backend": "trl.grpo", "init": None, "args": {"learning_rate": 1e-5}}
     d = dump(b)
     assert d["env"]["scenario"]["pools"] == "${data.pools}"
     assert d["env"]["adversary"]["run_bank"] == "${probes.base}"
@@ -296,6 +296,7 @@ ARGS = {
     "MultiTurn": {"pools": {"a": ["x", "y"]}}, "SingleTurn": {"items": [{"property": "a", "prompt": "p"}]},
     "Forks": {"texts": {"a": ["x"]}}, "ForkRefit": {"data": {"type": "Forks", "texts": {"a": ["x"]}}}, "Budget": {"R": 1, "M": 2, "S": 3}, "Static": {"probes": []},
     "Stay": {"targets": TG, "reads": {"type": "StayReads", "layers": [1]}}, "StayReads": {"layers": [1, 2]},
+    "ActMatch": {"layers": [1]},
     "ActAnchor": {"targets": TG, "layers": [1]}, "PanelAnchors": {"panel": {"type": "BasePanel"}},
     "TICAOff": {"targets": {"type": "TICATargets", "off_role": "off"}}, "HideClip": {"clip": 0.5}, "CapNLL": {"forks": {"type": "CapForks"}},
     "CapKL": {"forks": {"type": "CapForks"}}, "CapHide": {"forks": {"type": "CapForks"}},
@@ -305,6 +306,8 @@ ARGS = {
             "terms": {"evade": {"term": {"type": "Evade"}, "weight": 0.5}}}},
     "Jsonl": {"path": "/nonexistent/rows.jsonl"}, "Panel": {"probes": []}, "Counterfactual": {"repair": FN},
     "ProbeMeta": {"name": "p", "kind": "linear"}, "Hidden": {"layers": [1]},
+    "StandingDetector": {"kinds": ["evdetsel@16"]},
+    "Mix": {"p": 0.5, "a": {"type": "Fixed", "kind": "linear"}, "b": {"type": "Uniform", "kinds": ["linear"]}},
     "BankFit": {"pools": {"cats": ["a cat"]}, "negatives": ["plain"], "layers": [1]},
 }
 # no config form of their own: services built from a policy (ChatTokens / Reader via load_policy and the chat

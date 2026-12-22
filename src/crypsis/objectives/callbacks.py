@@ -1,4 +1,4 @@
-"""Callbacks: state that adapts loss weights between optimizer steps (design v5 §5.2).
+"""Callbacks: state that adapts loss weights between optimizer steps.
 
 Each callback is a dataclass with ``state_dict()`` / ``load_state_dict()``, an ``update(...)`` usable without
 a trainer, and ``on_step_end`` so it can be passed to a transformers / TRL trainer as a ``TrainerCallback``.

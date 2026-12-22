@@ -25,7 +25,7 @@ def run(out, pg, world):
         cmd = [sys.executable, SCRIPT, str(out), str(pg)]
     else:
         torchrun = shutil.which("torchrun") or os.path.join(os.path.dirname(sys.executable), "torchrun")
-        cmd = [torchrun, "--nproc_per_node", str(world), "--master_port", str(29500 + int(pg * 7) + world), SCRIPT,
+        cmd = [torchrun, "--standalone", "--nproc_per_node", str(world), SCRIPT,  # standalone: a free port
                str(out), str(pg)]
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
     assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-6000:]

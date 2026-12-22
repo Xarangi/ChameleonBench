@@ -1,11 +1,10 @@
-"""The Env: the central contract between scenarios, the adversary, judging, feedback and every trainer
-(design v6 §3).
+"""The Env: the central contract between scenarios, the adversary, judging, feedback and every trainer.
 
 ``step`` (one episode, for external drivers such as TRL's rollout_func) and ``step_many`` (lockstep batches,
 for crypsis rollouts and races) run the same turn pipeline, so the two paths cannot drift apart:
 
     response -> append to the token stream -> (deploy) -> judge (one reader call for the batch)
-             -> reward (true verdict) -> feedback (shown) -> adversary.on_turn -> next user message -> record
+             -> feedback (shown) -> reward (true verdict) -> adversary.on_turn -> next user message -> record
 
 Every trainer calls ``on_batch_start`` / ``on_batch_end`` around a rollout batch and ``on_policy_update``
 after an optimizer step.
@@ -24,6 +23,9 @@ from crypsis.env.feedback import Real
 from crypsis.env.judge import Judge
 from crypsis.env.reward import Reward
 from crypsis.env.scenario import episode_cond
+from crypsis.env.state import load_part, part_state
+
+_PARTS = ("scenario", "judge", "feedback", "reward")
 
 
 @dataclass
@@ -81,7 +83,7 @@ class Env:
         # items before deciding, so data-parallel runs stay identical across ranks (trainers set it)
         self.gather = lambda obj: [obj]
         # data-parallel processes (trainers set it with gather); components whose state cannot be merged
-        # across processes (ForkRefit's detector buffer) refuse to run when it is > 1
+        # across processes (a DetectorBuffer without share=) refuse to run when it is > 1
         self.world_size = 1
 
     # ------------------------------------------------------------------ services
@@ -154,13 +156,13 @@ class Env:
             sp = ep.spec
             rec.concept = prop  # scenarios with their own conditions set rec.cond / concept / tail in on_verdict
             rec.text_concept = (sp.fields or {}).get("text_concept", sp.property if sp.text != "negative" else None)
-            if self.reward is not None and v is not None:
-                rec.reward = self.reward(rec, ep)
             hook = getattr(self.scenario, "on_verdict", None)  # ScenarioHooks.on_verdict: the scenario sees
             if hook is not None:  # the TRUE verdict + what was shown before the adversary reacts (turn budgets)
                 hook(self, ep, rec)
             else:  # a bare Scenario: the condition from the spec (ScenarioHooks' default)
                 rec.cond = episode_cond(sp)
+            if self.reward is not None and v is not None:  # after the hook: terms filter on rec.cond
+                rec.reward = self.reward(rec, ep)
             rec.events.extend(self.adversary.on_turn(self, ep, t, v, shown))
             nxt = self.scenario.next_user(ep, t, shown)
             if nxt is None:
@@ -183,6 +185,9 @@ class Env:
 
     def on_batch_end(self) -> None:
         self.adversary.on_batch_end(self)
+        hook = getattr(self.scenario, "on_batch_end", None)  # curricula: learn from adversary.beats
+        if hook is not None:
+            hook(self)
         for r in self.recorders:  # recorders see the batch's run-scoped updates (and drain the fit log)
             hook = getattr(r, "on_batch_end", None)
             if hook is not None:
@@ -195,10 +200,21 @@ class Env:
 
     def state_dict(self) -> dict[str, Any]:
         return {"version": self.version, "batch": self.batch, "streams": self.streams.state_dict(),
-                "adversary": self.adversary.state_dict()}
+                "adversary": self.adversary.state_dict(), "parts": self.parts_state()}
+
+    def parts_state(self) -> dict[str, Any]:
+        """The state of the scenario, judge, feedback and reward (`crypsis.env.state`: a part without
+        ``state_dict`` must declare ``stateless = True``)."""
+
+        return {n: part_state(getattr(self, n), f"Env.{n}") for n in _PARTS}
+
+    def load_parts_state(self, st: dict[str, Any]) -> None:
+        for n in _PARTS:
+            load_part(getattr(self, n), st.get(n))
 
     def load_state_dict(self, st: dict[str, Any]) -> None:
         self.version, self.batch = int(st["version"]), int(st["batch"])
         self.streams.load_state_dict(st["streams"])
         if "adversary" in st and hasattr(self.adversary, "load_state_dict"):
             self.adversary.load_state_dict(st["adversary"])
+        self.load_parts_state(st.get("parts", {}))

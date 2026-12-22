@@ -1,4 +1,4 @@
-"""The probe facade (design v5 §4.2): every verified monitor kind as a `crypsis.probes.protocol.Probe`.
+"""The probe facade: every verified monitor kind as a `crypsis.probes.protocol.Probe`.
 
 `MonitorProbe` wraps a legacy monitor (ConceptProbeBank row, MetaDetector, the zoo monitors incl.
 token kinds and ensembles, MLPMonitor, OODMonitor, EvDetMonitor) without touching its math:
@@ -33,11 +33,10 @@ from typing import Any
 import torch
 
 from crypsis.core.records import Hidden
-from crypsis.probes.base import MonitorPool, PoolEntry, monitor_from_state, n_rows
+from crypsis.probes.base import MonitorPool, PoolEntry, monitor_from_state, monitor_state, n_rows
 from crypsis.probes.cache import data_digest
 from crypsis.probes.fit import GateFail
-from crypsis.probes.kinds import PROBE_KINDS, parse_kind, split_version
-from crypsis.probes.kinds import evdet as K_ev
+from crypsis.probes.kinds import PROBE_KINDS, FitRequest, parse_kind, split_version
 from crypsis.probes.kinds.linear import ConceptProbeBank
 from crypsis.probes.kinds.zoo import ENS_LAYERS, EnsembleMonitor
 from crypsis.probes.protocol import Probe, ProbeMeta, Reads
@@ -247,10 +246,10 @@ def fit_probe(kind: str, pos_reads, neg_reads=None, *, layers: Sequence[int], po
     calibration rows, mismatch_reads = the policy's mismatch rows (*sel kinds), buffer = the
     run's EvDetBuffer (a fresh one if None), version / cal_fallback as in kinds.evdet. "ood" fits
     on pos_reads as reference states (threshold at gate.fpr if a gate is given). Extra keywords go
-    to fit_with_info (k, hidden, steps, ...).
+    to the kind's fit (k, hidden, steps, ...).
     """
 
-    from crypsis.probes.fit import fit_with_info
+    from crypsis.probes.fit import run_fit
 
     spec = parse_kind(kind)
     fam = spec.family
@@ -272,47 +271,35 @@ def fit_probe(kind: str, pos_reads, neg_reads=None, *, layers: Sequence[int], po
     name = name or f"{fam}_{concept or 'all'}_L{'-'.join(map(str, layers))}"
     P = _layer_map(pos_reads, layers, view)
     L = layers[0]
-    meta_fpr = gate.fpr if gate is not None else None
-    if info_k.module == "evdet":
+    fpr = gate.fpr if gate is not None else info_k.fpr
+    if info_k.fpr is not None:  # a kind that calibrates itself
+        fpr = kw.get("fpr", fpr)
+    req = FitRequest(fam, None, gate=gate, name=name, layers=tuple(layers), concept=concept,
+                     C=info_k.C if C is None else C, version=version, seed=seed, perf=perf, device=device,
+                     exclude_layers=exclude_layers, options=kw)
+    at = lambda m: None if m is None else m[L]  # noqa: E731
+    if info_k.paired:
         nview = "reference" if isinstance(neg_reads, Mapping) and "reference" in neg_reads else view
-        N = _layer_map(neg_reads, [L], nview)
-        cal = _layer_map(cal_reads, [L], nview) if cal_reads is not None else None
-        mis = _layer_map(mismatch_reads, [L], view) if mismatch_reads is not None else None
-        buffer = buffer if buffer is not None else K_ev.EvDetBuffer()
-        cal_x = cal[L] if cal is not None else torch.zeros(0, P[L].shape[1])
+        N, cal = _layer_map(neg_reads, [L], nview), _layer_map(cal_reads, [L], nview)
+        mis = _layer_map(mismatch_reads, [L], view)
         data_hash = data_digest(P, N, cal, mis)
-        mon, info = K_ev.fit_evdet(buffer, L, concept, P[L], N[L], cal_x, gate, name=name,
-                                   kind=fam, mis_rows=mis[L] if mis is not None else None,
-                                   C=0.1 if C is None else C, version=version,
-                                   cal_fallback=cal_fallback)
+        req = replace(req, pos=at(P), neg=at(N), cal=at(cal), mismatch=at(mis), buffer=buffer,
+                      cal_fallback=cal_fallback)
     else:
-        N = _layer_map(neg_reads, layers, view)
-        NP = _layer_map(np_reads, layers, view)
+        N, NP = _layer_map(neg_reads, layers, view), _layer_map(np_reads, layers, view)
         data_hash = data_digest(P, N, NP)
         if gate is not None and NP is None:
-            if gate.min_tpr_np > 0:
+            if gate.min_tpr_np > 0 and info_k.role == "concept":
                 raise ValueError("gate.min_tpr_np > 0 needs np_reads (no-prompt positives)")
             NP = P
-        # what the kind's fit takes: {layer: x} maps (multi-layer kinds; the gated linear refit
-        # picks its best layer; the MLP refit reads RefitData) or layers[0]'s rows
-        by_layer = (info_k.multi_layer or info_k.module == "mlp"
-                    or (info_k.module == "linear" and gate is not None))
-        if info_k.module == "ood":  # fit_with_info thresholds at fpr, else gate.fpr, else 0.01
-            pos, neg, np_pos = P[L], None, None
-            meta_fpr = kw.get("fpr", gate.fpr if gate is not None else 0.01)
-        elif by_layer:
-            pos, neg, np_pos = P, N, NP
-        else:
-            pos, neg, np_pos = P[L], N[L], None if NP is None else NP[L]
-        mon, info = fit_with_info(
-            fam, pos, neg, np_pos, gate, seed, name=name, layer=L, concept=concept,
-            C=0.01 if C is None else C, perf=perf, device=device, exclude_layers=exclude_layers,
-            **kw)
+        maps = info_k.multi_layer or info_k.layer_maps  # {layer: rows}, else the rows at layers[0]
+        req = replace(req, **{k: x if maps else at(x) for k, x in (("pos", P), ("neg", N), ("np_pos", NP))})
+    mon, info = run_fit(info_k, req)
     if mon is None:
         return GateFail(kind, info)
-    probe = wrap(mon, concept=None if _generic(mon) else concept,
+    probe = wrap(mon, concept=None if _generic(mon) or info_k.generic else concept,
                  kind=fam, version=version, span=span, view=view,
-                 fpr=meta_fpr,
+                 fpr=fpr,
                  auroc=info.get("auroc"), data_hash=data_hash, context=context)
     probe.fit_info = info
     return probe
@@ -422,13 +409,23 @@ class ProbeBank:
                                  [MonitorProbe(mon, p.meta) for p in e.probes]))
         return ProbeBank(out)
 
+    def to_(self, device) -> ProbeBank:
+        """Move the bank in place: its probe objects stay the same, so an Env, recorder or loss term that already
+        holds some of them judges with the moved ones."""
+
+        for e in self.entries:
+            e.monitor = e.monitor.to(device)
+            for p in e.probes:
+                p.monitor = e.monitor
+        return self
+
     # ------------------------------------------------------------------- disk
     def save(self, directory: Path | str) -> None:
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         manifest = []
         for e in self.entries:
-            torch.save(e.monitor.state(), d / f"{e.monitor.name}.pt")
+            torch.save(monitor_state(e.monitor), d / f"{e.monitor.name}.pt")
             manifest.append({"name": e.monitor.name, "round": e.round, "family": e.family,
                              "held_out": e.held_out,
                              "probes": [p.meta.to_dict() for p in e.probes]})

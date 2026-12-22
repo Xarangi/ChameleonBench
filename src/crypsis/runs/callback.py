@@ -1,5 +1,5 @@
 """``RunCallback``: the transformers TrainerCallback that writes metrics.jsonl (one row per log call, rank 0),
-checkpoint / train events, and the optional wandb mirror (design §8.4)."""
+checkpoint / train events, and the optional wandb mirror."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ from transformers import TrainerCallback
 from .mirror import make_mirror
 from .writers import append_rows
 
-NAMESPACES = ("loss/", "opt/", "env/", "adv/", "src/", "sys/", "crypsis/", "train/", "trl/", "eval/")
+TRL_GROUPS = ("completions/", "rewards/", "sampling/", "tools/")  # TRL's own grouped keys
 
 
 def namespaced(logs: dict) -> dict:
-    """TRL keys without one of our namespaces go under ``trl/``; namespaced keys are kept."""
+    """TRL's keys go under ``trl/``; grouped keys of ours (``loss/``, ``env/``, a term's own ``pref/``) are kept."""
 
-    return {(k if k.startswith(NAMESPACES) else f"trl/{k}"): v for k, v in (logs or {}).items()}
+    return {(k if "/" in k and not k.startswith(TRL_GROUPS) else f"trl/{k}"): v for k, v in (logs or {}).items()}
 
 
 class RunCallback(TrainerCallback):

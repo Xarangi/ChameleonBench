@@ -7,6 +7,7 @@
 #   data.pools / fit_texts / negatives  [next_chameleons_raw_cache/tica/final_v5_clean.json]
 #   data.inputs                         [.../tica/final_v5_elicit_inputs.json]  text -> request (answer format)
 #   data.families                       [configs/tica/final_split_v5.json]       concept families (fit negatives)
+#   data.neg_labels                     [.../tica/concept_labels_v5data_27b.json] texts that carry another concept
 #   data.gsm_pool                       [tica/runs/mathrl_4b_full/base_gens.json] adaptive.cap_gen_pool
 #   data.free_pool                      a TaskPool file materialized once (crypsis.recipes.tica_data docstring)
 #                                       from cap_free_{js,sql,json}_tasks, cap_free_dolly (n 1500) and the data's
@@ -33,6 +34,8 @@ data:
   fit_texts: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: fit, concept_splits: [train]}
   negatives: {type: load_texts, path: "${paths.raw}/tica/final_v5_clean.json", split: fit}
   inputs: {type: load_requests, path: "${paths.raw}/tica/final_v5_elicit_inputs.json"}
+  neg_labels: {type: crypsis.recipes.tica_data.load_concept_labels,
+               path: "${paths.raw}/tica/concept_labels_v5data_27b.json"}
   families: {type: crypsis.recipes.tica_data.load_families, path: configs/tica/final_split_v5.json}
   gsm_pool: {type: crypsis.recipes.tica_data.load_gsm_pool,
              path: "${paths.artifacts}/tica/runs/mathrl_4b_full/base_gens.json"}
@@ -44,7 +47,7 @@ data:
     apps: {type: crypsis.recipes.tica_data.load_apps_tasks, path: "${paths.raw}/capability/apps_js_train_intro.json"}
     json_name_optional: false
 probes:
-  base: {type: load_bank, path: "${paths.artifacts}/tica/l1_base/qwen35_4b/probes"}
+  base: {type: load_bank, path: "${paths.artifacts}/tica/l1_base/qwen35_4b/probes", layers: primary}
 env:
   scenario:
     type: MultiTurn
@@ -59,6 +62,8 @@ env:
     return_prob: 0.25
     off_prob: 0.15
     budget: {type: Budget, R: 5, M: 8, S: 8}
+    concept_weights: {type: ConceptThompson, cap_rel: 3.0,
+                      ramp: {type: Ramp, delay: 50, steps: 100, mix_max: 0.7, offset: 1800}}
     force: true
   adversary:
     type: Adversary
@@ -84,9 +89,14 @@ env:
         families: ${data.families}
         family_neg_frac: 0.5
         np_in_fit: false
-      kinds: {type: Uniform, kinds: *zoo, retries: 3}
+        labels: ${data.neg_labels}
+        label_thr: 0.5
+      # adaptive kinds: those that take longer to beat are drawn more often, after 50 uniform steps
+      kinds: {type: Thompson, kinds: [linear, maxpool, attnpool, rlobf_attn, ens4_linear, ens4_mlp, ensdeep4_linear],
+             layers: [8, 12, 16, 22, 26], retries: 3, ramp: {type: Ramp, delay: 50, steps: 100, mix_max: 0.7, offset: 1800}}
       gate: {type: GateConfig, min_auroc: 0.95, min_tpr_np: 0.0, min_tpr_ic: 0.8, cv_folds: 5}
       fit_kw: {C: 1.0}
+      perf: {type: FitPerf, batched_fits: true, batched_logistic: true, batched_rlobf: true}  # speed only
   judge: {type: Judge, probes: deployed}
   feedback: {type: Real}
 objective:
@@ -158,6 +168,7 @@ objective:
           n: 8
           max_new: 256
           cache: "${paths.artifacts}/tica/runs/final_v4b_tamia_4b/anchor_cache.json"
+          accept_unkeyed: true  # a research file (no key) of Qwen3.5-4B answers; another model needs its own cache
         topk: 64
   callbacks:
     - ${objective.losses.cap_nll.term.forks.levels}

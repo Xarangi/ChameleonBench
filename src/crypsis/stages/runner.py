@@ -1,4 +1,4 @@
-"""``crypsis run``: one config file -> one recorded run (design §8.5).
+"""``crypsis run``: one config file -> one recorded run.
 
     run(config_path, overrides)          # a new run directory under ${paths.runs} (or ``root``)
     run(resume="<run dir>")              # continue a run from its config.resolved.yaml
@@ -11,8 +11,8 @@ weights) and, for training, the run callback (metrics.jsonl, events, optional wa
 Stages by ``run.kind``:
 - ``fit``: every ``probes.<name>`` node that is a `BankFit` is fit on the model (adapter off) and saved to
   ``<run>/banks/<name>`` (load it later with ``{type: load_bank, path: <run>/banks/<name>}``);
-- ``train``: Env + `make_trainer`; checkpoints in ``<run>/checkpoints``; periodic races every ``eval.every``
-  steps into ``<run>/evals/<race>@<step>``;
+- ``train``: the Env and objective on ``trainer.backend`` (`crypsis.trainers.backends`); checkpoints in
+  ``<run>/checkpoints``; periodic races every ``eval.every`` steps into ``<run>/evals/<race>@<step>``; ``trainer.init`` starts from another run's checkpoint;
 - ``eval``: each race of ``eval.races`` on the configured model, or on each ``checkpoints`` entry
   (``<run dir or id>@<step>``), into ``<run>/evals/<race>`` (``<race>@<run id>@<step>`` per checkpoint).
 """
@@ -20,30 +20,34 @@ Stages by ``run.kind``:
 from __future__ import annotations
 
 import copy
-import dataclasses
 import json
 import signal
+import warnings
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
+from crypsis.config.sections import PerfSection
 from crypsis.core.rng import derive
+from crypsis.stages.races import barrier, chat_of, reader_of, run_races
 
 
 # --------------------------------------------------------------------------- run directory plumbing
 
 
-def _dist():
-    try:
-        from accelerate import PartialState
+def _dist(timeout_hours: float):
+    """(rank, world, state). The process group is created here, so its timeout is set here."""
 
-        st = PartialState()
-        return st.process_index, st.num_processes, st
-    except Exception:  # noqa: BLE001 - no accelerate state: one process
-        return 0, 1, None
+    from accelerate import PartialState
+
+    from crypsis.core.paths import dist_env
+
+    kw = {"timeout": timedelta(hours=timeout_hours)} if dist_env()[0] > 1 else {}
+    st = PartialState(**kw)
+    return st.process_index, st.num_processes, st
 
 
 def _broadcast(obj, state):
-    if state is None or state.num_processes == 1:
+    if state.num_processes == 1:
         return obj
     from accelerate.utils import broadcast_object_list
 
@@ -52,7 +56,7 @@ def _broadcast(obj, state):
     return box[0]
 
 
-def _runs_root(root) -> Path:
+def runs_root(root) -> Path:
     if root is not None:
         return Path(root)
     from crypsis.core.paths import Paths
@@ -63,13 +67,36 @@ def _runs_root(root) -> Path:
     return Path(p.runs)
 
 
+def _resolve_init(built, root, resume) -> None:
+    """``trainer.init`` -> ``built.init`` plus an input entry with its content hash (so the recipe hash covers
+    the weights the run starts from). A resumed run that already has a checkpoint no longer needs the parent:
+    if that is gone, its recorded hash stands."""
+
+    from crypsis.stages.checkpoints import Init, newest_complete
+
+    node = built.trainer.get("init") if built.run.kind == "train" else None
+    if node is None:
+        return
+    try:
+        built.init = Init.from_config(node, root)
+        file, digest = str(built.init.path), built.init.digest()
+    except FileNotFoundError:
+        if resume is None or newest_complete(Path(resume) / "checkpoints") is None:
+            raise
+        from crypsis.runs import RunDir
+
+        old = RunDir.open(resume).manifest["inputs"]["trainer.init"]
+        file, digest = old["file"], old["hash"]
+    built.inputs.append({"path": "trainer.init", "factory": "checkpoint", "args": dict(node), "file": file,
+                         "hash": digest, "placeholder": False})
+
+
 def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_only=False):
     """(built, rundir, session, rank, world): build the config and create (or resume) the run directory."""
 
     from crypsis import config as C
     from crypsis.runs import RecipeChanged, RunDir
 
-    rank, world, state = _dist()
     if resume is not None:
         cfg = copy.deepcopy(RunDir.open(resume).resolved)
         text, overrides = None, list(overrides)
@@ -80,7 +107,12 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
     else:
         cfg = C.load(config_path, overrides)
         text = Path(config_path).read_text() if config_path and Path(str(config_path)).is_file() else None
+    hours = (cfg.get("perf") or {}).get("dist_timeout_hours")
+    rank, world, state = _dist(PerfSection.dist_timeout_hours if hours is None else float(hours))
     built = C.build(cfg, check=check_only)
+    validate(built)
+    if not check_only:
+        _resolve_init(built, root if resume is None else Path(resume).resolve().parent, resume)
     resolved = C.dump(built)
     h = C.recipe_hash(resolved, built.input_hashes)
     if check_only:
@@ -95,8 +127,11 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
                 raise RecipeChanged(f"resume of {rd.run_id} refused: world size {world} != {was} (per-rank "
                                     "batches, sampling and per-rank state depend on it)")
         else:
-            rd = RunDir.create(_runs_root(root), built.run.name, text or C.pretty(cfg), list(overrides), resolved, h,
-                               inputs, parent=built.run.parent, reproducible=C.is_reproducible(resolved))
+            rd = RunDir.create(runs_root(root), built.run.name, text or C.pretty(cfg), list(overrides), resolved, h,
+                               inputs, parent=built.run.parent or (built.init.tag if built.init else None),
+                               reproducible=C.is_reproducible(resolved))
+        if built.resolved_layers:  # a resume starts from integers: nothing to resolve, the record stays
+            rd.update(resolved_layers={**rd.manifest.get("resolved_layers", {}), **built.resolved_layers})
         path = str(rd.path)
     path = _broadcast(path, state)
     if rank != 0:
@@ -106,7 +141,6 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
     if rank != 0:
         rd.start_session(rank, world, session=k)
     return built, rd, k, rank, world
-
 
 
 class Stop:
@@ -145,104 +179,7 @@ def _guarded(rd, fn, stop: Stop):
     return out
 
 
-def _record_cfg(built) -> dict:
-    return dataclasses.asdict(built.record)
-
-
-def _chat(built, policy):
-    from crypsis.models.spans import ChatTokens
-
-    if built.chat_tokens is not None:
-        return built.chat_tokens
-    stop = tuple(dict.fromkeys([*built.chat.stop_ids, *sorted(policy.eos_ids)]))  # as load_policy does
-    return ChatTokens(policy.tokenizer, template_kwargs=dict(built.chat.template_kwargs), stop_ids=stop,
-                      gen_prefix=built.chat.gen_prefix)
-
-
-def _reader(built, policy):
-    from crypsis.models.reader import Reader
-
-    return Reader(policy, batch_size=int(built.perf.read_batch or 16))
-
-
-def _bind(env, built, policy):
-    env.bind(chat=_chat(built, policy), reader=_reader(built, policy))
-    return env
-
-
-def _barrier(world: int) -> None:
-    if world > 1:
-        from accelerate import PartialState
-
-        PartialState().wait_for_everyone()
-
-
-# --------------------------------------------------------------------------- races
-
-
-def _summary(res) -> dict:
-    """`Results.summary()` (beat blocks for multi-turn races, pass rates for single-turn ones, why, validity,
-    per-check rates) plus beat by concept for multi-turn races. A failing table is recorded as an error and
-    never loses the episodes' records."""
-
-    try:
-        out: dict[str, Any] = dict(res.summary())
-        if "beat" in out:
-            out["beat_by_concept"] = res.beat(by="concept")
-    except Exception as e:  # noqa: BLE001
-        out = {"error": repr(e)}
-    return json.loads(json.dumps(out, default=str))
-
-
-def run_races(built, policy, rd, session, rank, world, *, tag: str | None = None, step: int | None = None,
-              callback=None) -> dict[str, dict]:
-    """Every race of ``built.eval.races`` with ``policy`` on rank 0 (other ranks wait): a fresh Env per race, a
-    run recorder into ``evals/<race>[@tag][@step]``, ``summary.json`` there and one ``eval`` event. A race is one
-    sequential process (its adversary state runs across batches), so it is not split over ranks. Returns
-    {race: summary} on rank 0, {} elsewhere."""
-
-    from crypsis.config.build import race_env
-    from crypsis.evals import evaluate
-    from crypsis.runs import RunRecorder
-
-    out = {}
-    if rank == 0:
-        for name, race in built.eval.races.items():
-            sub = "@".join(x for x in (name, tag, None if step is None else str(step)) if x)
-            d = rd.sub("evals", sub)
-            env = _bind(race_env(built, name, race), built, policy)
-            rec = RunRecorder(d, session, 0, _record_cfg(built), context={"race": name, "step_trained": step})
-            res = evaluate(policy, env, race.episodes, list(race.seeds), recorders=[rec.attach(env)],
-                           batch=race.batch, max_new=race.max_new, temperature=race.temperature)
-            rec.close()
-            summ = {"race": name, "tag": tag, "step": step, "episodes": race.episodes, "seeds": list(race.seeds),
-                    **_summary(res)}
-            (d.path / "summary.json").write_text(json.dumps(summ, indent=1, default=str))
-            if callback is not None:
-                callback.log_eval(name, summ, step=step, path=str(d.path))  # event + mirror
-            else:
-                rd.event("eval", name=name, step=step, tag=tag, path=str(d.path), summary=summ)
-            out[name] = summ
-    _barrier(world)
-    return out
-
-
 # --------------------------------------------------------------------------- stages
-
-
-def _stateful(built) -> dict:
-    """Every built part with state (callbacks, loss-term sources such as StayReads / PanelAnchors) outside the
-    Env (the Env saves its adversary itself), once each, keyed by its first node path."""
-
-    out, seen = {}, set()
-    for path, obj in built._b.memo.items():
-        if path == "env" or path.startswith(("env.", "eval.")) or obj is None or id(obj) in seen:
-            continue
-        if callable(getattr(obj, "state_dict", None)) and callable(getattr(obj, "load_state_dict", None)):
-            if not isinstance(obj, (list, dict, tuple)) and not hasattr(obj, "named_parameters"):
-                seen.add(id(obj))
-                out[path] = obj
-    return out
 
 
 def stage_fit(built, rd, session, rank, world) -> dict:
@@ -250,7 +187,7 @@ def stage_fit(built, rd, session, rank, world) -> dict:
     from crypsis.stages.fit import BankFit, fit_bank
 
     policy = built.model
-    chat, reader = _chat(built, policy), _reader(built, policy)
+    chat, reader = chat_of(built, policy), reader_of(built, policy)
     out = {}
     for name, spec in built.probes.items():
         if not isinstance(spec, BankFit):
@@ -265,121 +202,17 @@ def stage_fit(built, rd, session, rank, world) -> dict:
             kept = sum(bool(r["kept"]) for r in rows)
             rd.event("bank", name=name, path=str(d), kept=kept, attempts=len(rows))
             out[name] = {"kept": kept, "attempts": len(rows)}
-    _barrier(world)
+    barrier(world)
     return out
 
 
-def _trl_args(built, output_dir: str):
-    import trl
-
-    args = dict(built.trainer.get("args") or {})
-    for k in ("output_dir", "report_to", "logging_steps", "seed"):
-        if k in args:
-            raise ValueError(f"trainer.args.{k} is set by crypsis (run directory, recording, run.seed)")
-    args.update(output_dir=str(output_dir), report_to="none", logging_steps=1,
-                seed=derive(built.run.seed, "trl") & 0x7FFFFFFF)
-    # crypsis read losses need no group-relative advantage: with pg_weight 0, one generation per slot is valid and
-    # TRL's runtime handles it (reward std over a group of 1), but GRPOConfig's validation refuses it
-    ng = int(args.get("num_generations", 8))
-    if ng < 2 and built.pg_weight:
-        raise ValueError("trainer.args.num_generations: a policy-gradient run (objective.pg_weight > 0) needs >= 2")
-    if ng < 1:
-        raise ValueError("trainer.args.num_generations: must be >= 1")
-    g = trl.GRPOConfig(**{**args, "num_generations": _OneGen(2)}) if ng == 1 else trl.GRPOConfig(**args)
-    g.num_generations = ng
-    if g.mask_truncated_completions:
-        raise ValueError("trainer.args.mask_truncated_completions: must be false (crypsis completions end after "
-                         "the end-of-turn token, which TRL reads as truncation)")
-    return g
-
-
-class _OneGen(int):
-    """Stands in for num_generations=1 during GRPOConfig validation only: compares as 2 (passes the ">= 2" check)
-    and divides every batch size (passes the group-divisibility checks). Replaced by 1 right after."""
-
-    def __rmod__(self, other):
-        return 0
-
-
-def _complete_checkpoint(ckdir: Path) -> str | None:
-    """The newest checkpoint holding both trainer and crypsis state (a preempted save may be partial)."""
-
-    from crypsis.trainers.trainer import STATE_FILE
-
-    cks = sorted(ckdir.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
-    for ck in reversed(cks):
-        if (ck / "trainer_state.json").is_file() and (ck / STATE_FILE).is_file():
-            return str(ck)
-    return None
-
-
 def stage_train(built, rd, session, rank, world, *, resume: bool = False, stop: Stop | None = None):
-    from transformers import TrainerCallback
+    from crypsis.trainers.backends import get_backend
 
-    from crypsis.runs import RunCallback, RunRecorder
-    from crypsis.trainers.trainer import make_trainer
-
-    policy, env = built.model, built.env
-    if env is None:
+    if built.env is None:
         raise ValueError("a train run needs an env section")
-    _bind(env, built, policy)
-    rec = RunRecorder(rd, session, rank, _record_cfg(built)).attach(env)
-    env.recorders.append(rec)
-    gargs = _trl_args(built, Path(rd.path) / "checkpoints")
-    if rank == 0:
-        rd.update(trl_args=json.loads(gargs.to_json_string()))
-    mirror = dataclasses.asdict(built.record.mirror) if built.record.mirror else None
-    cb = RunCallback(rd, session, rank, mirror)
-
-    class Control(TrainerCallback):
-        """Periodic races (``eval.every``) and the SIGTERM stop, at step ends."""
-
-        def on_step_end(self, args, state, control, **kw):
-            if built.eval.every and built.eval.races and state.global_step % built.eval.every == 0:
-                was = policy.model.training
-                policy.model.eval()
-                try:
-                    run_races(built, policy, rd, session, rank, world, step=state.global_step, callback=cb)
-                finally:
-                    policy.model.train(was)
-            if stop is not None and stop.requested:
-                control.should_save = True
-                control.should_training_stop = True
-            return control
-
-    r = built.rollout
-    tr = make_trainer(policy, env, args=gargs, losses=built.losses, pg_weight=built.pg_weight,
-                      max_turns=r.max_turns or int(getattr(env.scenario, "turns", None) or 1), turn_tokens=r.turn_tokens, temperature=r.temperature, top_p=r.top_p,
-                      gen_batch=r.gen_batch, callbacks=[*built.callbacks, cb, Control()], hide_clip=built.hide_clip,
-                      stateful=_stateful(built))
-    ckpt = _complete_checkpoint(Path(rd.path, "checkpoints")) if resume else None
-    if resume and rank == 0:
-        rd.event("resume_from", session=session, checkpoint=ckpt,
-                 step=int(Path(ckpt).name.split("-")[1]) if ckpt else 0)
-    if stop is not None:
-        stop.soft = True
-    try:
-        tr.train(resume_from_checkpoint=ckpt)
-    finally:
-        if stop is not None:
-            stop.soft = False
-        rec.close()
-    return tr
-
-
-def _checkpoint_dir(spec: str, root) -> tuple[Path, str]:
-    """``<run dir or run id>@<step>`` -> (checkpoint dir, tag)."""
-
-    run, _, step = str(spec).rpartition("@")
-    if not run or not step.isdigit():
-        raise ValueError(f"checkpoint {spec!r}: expected <run dir or id>@<step>")
-    p = Path(run)
-    if not p.is_dir():
-        p = _runs_root(root) / run
-    ck = p / "checkpoints" / f"checkpoint-{int(step)}"
-    if not (ck / "adapter_model.safetensors").is_file():
-        raise FileNotFoundError(f"checkpoint {spec!r}: no adapter_model.safetensors in {ck}")
-    return ck, f"{p.name}@{int(step)}"
+    return get_backend(built.trainer["backend"]).train(built, rd, session, rank, world, resume=resume, stop=stop,
+                                                       init=built.init)
 
 
 def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
@@ -388,6 +221,7 @@ def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
     checkpoints. Each checkpoint's adapter hash is recorded."""
 
     from crypsis.runs.manifest import dir_hash
+    from crypsis.stages.checkpoints import resolve_checkpoint
 
     races = built.eval.races
     plain = {n: r for n, r in races.items() if not r.checkpoints}
@@ -397,7 +231,7 @@ def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
         out["model"] = run_races(built, built.model, rd, session, rank, world)
     specs = list(dict.fromkeys(c for r in races.values() for c in r.checkpoints))
     for spec in specs:
-        ck, tag = _checkpoint_dir(spec, root)
+        ck, tag = resolve_checkpoint(spec, root)
         built.model.load_adapter_weights(ck)
         if rank == 0:
             rd.event("checkpoint_eval", checkpoint=spec, path=str(ck), adapter_hash=dir_hash(ck))
@@ -407,32 +241,58 @@ def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
     return out
 
 
+def validate(built) -> None:
+    """What `crypsis run` and `crypsis check` refuse before anything starts: an Env (the run's or a race's) whose
+    parts do not fit together (``Env.validate``), and eval settings that would not do what they say. Building
+    every race env here also puts the inputs only races load into the manifest."""
+
+    from crypsis.config import ConfigError
+    from crypsis.config.build import race_envs
+
+    kind, races = built.run.kind, built.eval.races
+    if kind == "train" and built.env is None:
+        raise ConfigError("a train run needs an env section")
+    if kind == "eval" and not races:
+        raise ConfigError("an eval run needs eval.races")
+    fresh = ((built.cfg.get("model") or {}).get("adapter") or None) is not None \
+        and not built.cfg["model"]["adapter"].get("path")
+    for n, r in races.items():
+        if kind == "train" and r.checkpoints:
+            raise ConfigError(f"eval.races.{n}.checkpoints: only for eval runs (training races use the live model)")
+        if kind == "eval" and not r.checkpoints and fresh:
+            raise ConfigError(f"eval.races.{n}: no checkpoints and model.adapter is a fresh, untrained LoRA. Name "
+                              "checkpoints, set model.adapter.path, or drop model.adapter to race the base model")
+    envs = race_envs(built)
+    for name, env in [("env", built.env), *((f"eval.races.{n}", e) for n, e in envs.items())]:
+        if env is None:
+            continue
+        try:
+            env.validate()
+        except (ValueError, TypeError, NotImplementedError) as e:
+            raise ConfigError(f"{name}: {e}") from None
+    if kind == "train":
+        for n, e in envs.items():
+            shared = [a for a in ("items", "pools") if getattr(e.scenario, a, None) is not None
+                      and getattr(e.scenario, a) is getattr(built.env.scenario, a, None)]
+            if shared:
+                warnings.warn(f"eval.races.{n} draws from the training scenario's {' / '.join(shared)}: its results "
+                              "are not held-out (give the race its own data node)", stacklevel=2)
+
+
 def check(config_path, overrides=()):
-    """``crypsis check``: build without model or data (`crypsis.config.check`, race envs included), then what the
-    stages would refuse: the Env's scenario / adversary fit (``Env.validate``) and, for a train run, the TRL
-    arguments. Returns the Built."""
+    """``crypsis check``: build without model or data, then `validate` and, for a train
+    run, the training backend's own settings (the TRL arguments). Returns the Built."""
 
     from crypsis import config as C
+    from crypsis.trainers.backends import get_backend
 
-    built = C.check(config_path, overrides)
-    from crypsis.config.build import race_env
-
-    envs = [("env", built.env)] if built.env is not None else []
-    envs += [(f"eval.races.{n}", race_env(built, n, r)) for n, r in built.eval.races.items()]
-    if built.run.kind == "train" and built.env is None:
-        raise C.ConfigError("a train run needs an env section")
-    for name, env in envs:
-        validate = getattr(env, "validate", None)
-        if callable(validate):
-            try:
-                validate()
-            except (ValueError, TypeError, NotImplementedError) as e:
-                raise C.ConfigError(f"{name}: {e}") from None
+    built = C.build(C.load(config_path, overrides), check=True)
+    validate(built)
     if built.run.kind == "train":
         try:
-            _trl_args(built, "/nonexistent/crypsis-check")
+            get_backend(built.trainer["backend"]).check(built)
         except (ValueError, TypeError) as e:
-            raise C.ConfigError(f"trainer.args: {e}") from None
+            raise C.ConfigError(f"trainer: {e}") from None
     return built
 
 

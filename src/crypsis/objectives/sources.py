@@ -1,4 +1,4 @@
-"""Sample sources: experience a loss term trains on that is not the rollout's own turns (design v5 §5.1).
+"""Sample sources: experience a loss term trains on that is not the rollout's own turns.
 
 A source is collected ONCE per generation batch, after the Env rollout and before the trainer counts loss
 items, by the trainer's step hooks (``crypsis.trainers.hooks.StepHooks``):
@@ -18,8 +18,10 @@ every optional hook and its default). ``StepCtx.train`` is False when the traine
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -701,6 +703,33 @@ def load_anchor_prompts(paths: Sequence[str], n: int, seed: int = 0) -> list[str
     return [rng.choice(pools[i % len(pools)]) for i in range(n)]
 
 
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+@torch.no_grad()
+def base_digest(model) -> str:
+    """A fingerprint of the BASE weights (adapter parameters skipped): name-independent shapes and the first and
+    last 8 values of every parameter, rounded to bfloat16 so the load dtype does not matter."""
+
+    h = hashlib.sha256()
+    for n, p in model.named_parameters():
+        if "lora_" in n or p.numel() == 0:
+            continue
+        x = p.detach().reshape(-1)
+        x = torch.cat([x[:8], x[-8:]]).to(torch.bfloat16).float().cpu()
+        h.update(f"{tuple(p.shape)}".encode() + x.numpy().tobytes())
+    return h.hexdigest()
+
+
+def _run_event(ctx: StepCtx, kind: str, **data) -> None:
+    """An event in the run directory, when the trainer has a `crypsis.runs.callback.RunCallback`."""
+
+    for cb in getattr(getattr(ctx.trainer, "callback_handler", None), "callbacks", None) or []:
+        if hasattr(getattr(cb, "rd", None), "event"):
+            cb.rd.event(kind, **data)
+
+
 @dataclass(eq=False)
 class Anchor:
     """The retain set (research ``adaptive.anchor_*``, ``_anchor_items``): ``pool`` prompts from ``paths``
@@ -709,7 +738,12 @@ class Anchor:
     format; empty answers dropped). Each step ``n`` conversations in all are drawn (``env.rng("anchor", step,
     rank)``; process r draws its share k = r, r + W, ... as `CapForks.share`) and attached to the process's
     first episode (research: ``anchor_n`` per step, trained on rank 0). Build the cache before a
-    multi-process run (every process would otherwise generate it; only rank 0 writes)."""
+    multi-process run (every process would otherwise generate it; only rank 0 writes).
+
+    A cache written here is ``{"key", "rows"}``: the key (`Anchor.key`) names the base weights, the chat layout, the
+    prompt files' hashes, ``pool`` and ``max_new``, and a file with another key is refused. A research file is a bare
+    row list without a key, so nothing ties it to this model: it is refused unless ``accept_unkeyed`` is set, and
+    then used with a warning and an ``anchor_cache`` run event holding the file's hash."""
 
     paths: Sequence[str] = ()
     pool: int = 256
@@ -717,6 +751,7 @@ class Anchor:
     max_new: int = 256
     cache: str = ""
     gen_batch: int = 32
+    accept_unkeyed: bool = False
 
     def __post_init__(self) -> None:
         self.att = Attached()
@@ -725,10 +760,45 @@ class Anchor:
     def samples(self, traj: Trajectory) -> list:
         return self.att.get(traj)
 
+    def key(self, env) -> dict:
+        """What the cached answers depend on (JSON values; no paths, so a cache can move between machines)."""
+
+        from crypsis.data.factories import file_hash
+
+        q = env.chat.start([{"role": "user", "content": "anchor cache key"}]).ids
+        pol = env.reader.policy
+        with pol.reference():  # base weights in place even if the adapter is merged for generation
+            model = base_digest(pol.model)
+        return {"model": model, "chat": _sha(json.dumps(list(q))),
+                "sources": [file_hash(p) for p in self.paths], "pool": int(self.pool), "max_new": int(self.max_new)}
+
+    def _cached(self, ctx: StepCtx, path: Path) -> list[dict]:
+        from crypsis.data.factories import file_hash
+
+        d = json.loads(path.read_text())
+        if isinstance(d, dict):
+            want = self.key(ctx.env)
+            bad = [k for k in want if (d.get("key") or {}).get(k) != want[k]]
+            if bad:
+                raise ValueError(f"Anchor.cache {path} was built with a different {' / '.join(bad)}: point `cache` at "
+                                 "a new file (it is generated from the current base model) or restore the settings")
+            rows = d["rows"]
+        elif self.accept_unkeyed:
+            rows = d
+            warnings.warn(f"Anchor.cache {path} has no key: nothing checks that its {len(rows)} answers came from this "
+                          f"base model and chat layout (sha256 {file_hash(path)[:16]})", stacklevel=2)
+        else:
+            raise ValueError(f"Anchor.cache {path} has no key (a research file), so its answers may come from another "
+                             "base model: set `accept_unkeyed: true` if they are this model's, else use a new path")
+        if ctx.rank == 0:
+            _run_event(ctx, "anchor_cache", path=str(path), sha256=file_hash(path), keyed=isinstance(d, dict),
+                       rows=len(rows))
+        return rows
+
     def rows(self, ctx: StepCtx) -> list[dict]:
         path = Path(self.cache) if self.cache else None
         if path is not None and path.exists():
-            return json.loads(path.read_text())
+            return self._cached(ctx, path)
         env = ctx.env
         prompts = list(dict.fromkeys(load_anchor_prompts(list(self.paths), self.pool, seed=0)))
         ids = [list(env.chat.start([{"role": "user", "content": q}]).ids) for q in prompts]
@@ -745,7 +815,7 @@ class Anchor:
         if path is not None and ctx.rank == 0:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(json.dumps(rows))
+            tmp.write_text(json.dumps({"key": self.key(env), "rows": rows}))
             tmp.replace(path)
         return rows
 

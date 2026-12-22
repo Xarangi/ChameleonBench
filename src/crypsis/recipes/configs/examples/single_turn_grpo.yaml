@@ -1,0 +1,26 @@
+# Single turn, GRPO: sampled answers, rewarded for being correct and for keeping the probes quiet. No read losses.
+# `task: gsm8k` turns the dataset's rows into items (prompt, gold, and the property the bank must have a probe for:
+# crypsis.data.tasks.graded.CONCEPT). Own tasks: rows {"property", "prompt", "gold"} without `task`, graded by
+# `TaskCheck(grader: {type: fn, ref: "mylab.grade:ok"})`, a function (answer, gold, request) -> bool.
+base: _base.yaml
+run: {kind: train, name: example-grpo}
+data:
+  items: {type: load_items, path: "${paths.raw}/capability/gsm8k_train.json", task: gsm8k}
+  held: {type: load_items, path: "${paths.raw}/capability/gsm8k.json", task: gsm8k}
+env:
+  scenario: {type: SingleTurn, items: "${data.items}"}
+  adversary: {type: Static, probes: "${probes.base}"}
+  judge:
+    type: Judge
+    probes: deployed
+    checks: [{type: TaskCheck}]   # the check "correct"
+  reward:
+    type: Reward
+    terms:
+      correct: {weight: 1.0, term: {type: CorrectReward}}
+      evade: {weight: 0.2, term: {type: Evade}}   # -(max probe margin), clipped to +-5: 0.2 puts it on [-1, 1]
+objective: {pg_weight: 1.0}
+trainer:
+  args: {learning_rate: 1.0e-5, max_steps: 500, per_device_train_batch_size: 8, num_generations: 8, save_steps: 100}
+rollout: {turn_tokens: 256, gen_batch: 16}
+eval: {every: 100, races: {held: {episodes: 100, env: {scenario: {items: "${data.held}"}}}}}

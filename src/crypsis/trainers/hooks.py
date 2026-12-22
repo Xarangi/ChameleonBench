@@ -88,7 +88,8 @@ class StepHooks:
     def _cx_grouped(self):
         if self.crypsis_hide_clip is None:
             return []
-        return [(j, t) for j, t in enumerate(self.crypsis_losses) if getattr(t, "grad_group", None) == "hide"]
+        return [(j, t) for j, (t, w) in enumerate(self.crypsis_losses.items())
+                if w and getattr(t, "grad_group", None) == "hide"]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         from crypsis.trainers.trainer import COUNT_KEY, TRAJ_KEY
@@ -96,13 +97,11 @@ class StepHooks:
         grouped = self._cx_grouped() if torch.is_grad_enabled() and self.model.training else []
         if not grouped:
             return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
-        saved = dict(self.crypsis_losses)
-        for _, t in grouped:
-            self.crypsis_losses[t] = 0.0
+        self._cx_grouped_now = tuple(t for _, t in grouped)
         try:
             loss = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
         finally:
-            self.crypsis_losses.update(saved)
+            self._cx_grouped_now = ()
         trajs = inputs.get(TRAJ_KEY)
         if not trajs:
             return loss
@@ -111,9 +110,9 @@ class StepHooks:
         scale = self.accelerator.num_processes * self.args.steps_per_generation / self.current_gradient_accumulation_steps
         params = [p for p in self.crypsis_env.reader.policy.model.parameters() if p.requires_grad]
         for j, term in grouped:
-            w = saved[term]
+            w = self.crypsis_losses[term]
             items = term.plan(batch)
-            if not items or not w:
+            if not items:
                 continue
             reqs = term.requests(batch, items)
             res = reader.read(reqs, grad=True)

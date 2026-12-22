@@ -1,0 +1,14 @@
+# Eval only: race checkpoints of a finished run. No objective or trainer section is needed; a config derived from a
+# training recipe works too (its training-only sections and data are not built).
+base: _base.yaml
+run: {kind: eval, name: example-eval}
+model: {trainable: false}
+data:
+  items: {type: load_items, path: "${paths.raw}/capability/gsm8k.json", task: gsm8k}
+env:
+  scenario: {type: SingleTurn, items: "${data.items}"}
+  adversary: {type: Static, probes: "${probes.base}"}
+  judge: {type: Judge, probes: deployed, checks: [{type: TaskCheck}]}
+eval:
+  races:
+    held: {episodes: 200, seeds: [0, 1], checkpoints: ["<run id>@500"]}

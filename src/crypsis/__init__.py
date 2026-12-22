@@ -1,6 +1,6 @@
 """crypsis: a kit for training and evaluating language models that hide concepts from activation probes.
 
-Recipes import the package as ``cx``. A recipe is an environment plus a trainer (docs/crypsis-design.md §2):
+Recipes import the package as ``cx``. A recipe is an environment plus a trainer (docs/crypsis-design.md):
 
     import crypsis as cx
     env = cx.Env(cx.MultiTurn(...), cx.Adversary(...), cx.Judge(...), cx.Real())
@@ -29,7 +29,8 @@ _EXPORTS = {
         "Env", "Adversary", "BaseBank", "Static", "Judge", "MinChars", "PropertyForm", "Correct", "PassGate",
         "Real", "NoFeedback", "RandomCoin", "Falsify", "Forced", "Reward", "Pass", "Evade", "CheckPassed", "Length",
         "SingleTurn", "MultiTurn", "Budget", "Format", "OnPass", "OnCatch", "EveryK", "PerBatch", "ForkFit",
-        "BasePanel", "SwitchFork", "ForkRefit", "Forks", "Fixed", "Uniform", "rollout", "hf_generate")},
+        "BasePanel", "SwitchFork", "ForkRefit", "Forks", "Fixed", "Uniform", "Thompson", "Mix",
+        "Standing", "StandingDetector", "DetectorBuffer", "ConceptThompson", "Ramp", "BatchFit", "rollout", "hf_generate")},
     # objectives
     **{n: "crypsis.objectives" for n in ("Hide", "Match", "KL", "NLL", "LossBatch", "LossTerm")},
     "pairs": "crypsis.objectives.datasets", "passing": "crypsis.objectives.datasets",

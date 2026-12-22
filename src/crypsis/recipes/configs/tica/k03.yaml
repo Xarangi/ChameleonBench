@@ -5,6 +5,10 @@ base: k03q.yaml
 run: {name: k03-4b, parent: null}
 model:
   adapter: {path: null}
+env:
+  scenario: {concept_weights: {ramp: {offset: 0}}}
+  adversary:
+    fit: {kinds: {ramp: {offset: 0}}}
 objective:
   losses:
     cap_nll: {term: {forks: {free_episodes: 4, free_min_chars: 0}}}

@@ -319,7 +319,7 @@ def test_anchor_prompts_and_loss_match_research(qtok, tmp_path, monkeypatch):
     assert S.load_anchor_prompts([str(dolly), str(gsm)], 11, seed=0) == got["prompts"]
     chat = ChatTokens(qtok, template_kwargs={"enable_thinking": False})
     env = Env(MultiTurn({"x": ["t"]}), Adversary(), Judge(), seed=0).bind(chat=chat)
-    anc = S.Anchor(n=8, cache=str(cache))
+    anc = S.Anchor(n=8, cache=str(cache), accept_unkeyed=True)
     tr = mini_traj(RESULTS[:2])
     anc.collect(S.StepCtx(None, env, [tr, mini_traj(RESULTS[:2], "e1")]))
     term = S.AnchorKL(anc, topk=4)

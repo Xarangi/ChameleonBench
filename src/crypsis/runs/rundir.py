@@ -1,4 +1,4 @@
-"""The run directory (design §8.2): one directory per run, a fixed set of append-only files, sessions per launch.
+"""The run directory: one directory per run, a fixed set of append-only files, sessions per launch.
 
 Only rank 0 writes the manifest and events. ``status`` lives in manifest.json and every manifest update is an
 atomic rewrite.
@@ -59,6 +59,12 @@ def dict_diff(a: dict, b: dict) -> dict[str, tuple[Any, Any]]:
 def _allowed(key: str, kind: str | None = None) -> bool:
     ok = RESUME_ALLOWED + (RESUME_ALLOWED_TRAIN if kind == "train" else ())
     return any(key == p or key.startswith(p + ".") for p in ok)
+
+
+def _input_fixed(key: str, kind: str | None) -> bool:
+    """Whether an input's content must stay the same (a train run's races may change on resume)."""
+
+    return not (kind == "train" and str(key).startswith("eval."))
 
 
 class SubDir:
@@ -159,7 +165,8 @@ class RunDir:
 
             new_in, old_in = by_path(inputs), by_path(m.get("inputs"))
             ch = {k for k in set(new_in) | set(old_in)
-                  if (new_in.get(k) or {}).get("hash") != (old_in.get(k) or {}).get("hash")}
+                  if (new_in.get(k) or {}).get("hash") != (old_in.get(k) or {}).get("hash")
+                  and _input_fixed(k, kind)}
             if ch:
                 raise RecipeChanged(f"resume of {rd.run_id} refused; input content changed: {sorted(ch)}")
         hashed_change = kind == "train" and any(k.startswith(RESUME_ALLOWED_TRAIN) for k in diff)

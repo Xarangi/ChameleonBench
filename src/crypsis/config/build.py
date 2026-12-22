@@ -1,4 +1,4 @@
-"""``build`` turns a loaded config into objects, ``dump`` turns objects back into a config (design v6 §8.1).
+"""``build`` turns a loaded config into objects, ``dump`` turns objects back into a config.
 
 - ``type:`` nodes are instantiated from the alias table or an import path; keys are validated against dataclass
   fields (or the signature) with basic type checks, and every error names the node path
@@ -219,8 +219,8 @@ def _join(path: str, key) -> str:
 
 @dataclass
 class Built:
-    """The objects of a run. ``losses`` = {term: weight} for nonzero weights (what `make_trainer` takes);
-    ``loss_table`` keeps every term by name; ``inputs`` the factory nodes with their file hashes."""
+    """The objects of a run. ``losses`` = {term: weight} (what `make_trainer` takes; a term of weight 0 is
+    measured without gradient); ``loss_table`` the same by name; ``inputs`` the factory nodes with their file hashes."""
 
     cfg: dict
     run: S.RunSection
@@ -240,13 +240,15 @@ class Built:
     hide_clip: Any = None
     pg_weight: float = 1.0
     trainer: dict = field(default_factory=dict)
+    init: Any = None  # the resolved trainer.init (crypsis.stages.checkpoints.Init), set by the runner
     inputs: list = field(default_factory=list)
+    resolved_layers: dict = field(default_factory=dict)  # config path -> [depth fraction, layer]
     check: bool = False
     _b: Any = field(default=None, repr=False)
 
     @property
     def losses(self) -> dict:
-        return {t: w for t, w in self.loss_table.values() if w}
+        return dict(self.loss_table.values())
 
     @property
     def chat_tokens(self):
@@ -254,7 +256,12 @@ class Built:
 
     @property
     def input_hashes(self) -> dict[str, str]:
-        return {x["path"]: x["hash"] for x in self.inputs if x.get("hash")}
+        """Node path -> content hash of the inputs the recipe hash covers (a train run's races are not part of
+        its recipe, so neither are inputs only they load)."""
+
+        train = self.run.kind == "train"
+        return {x["path"]: x["hash"] for x in self.inputs
+                if x.get("hash") and not (train and x["path"].startswith("eval."))}
 
     def get(self, path: str) -> Any:
         """The object built at a node path (``env.adversary.initial.first``)."""
@@ -273,8 +280,19 @@ class _Builder:
         self.content: dict[tuple, Any] = {}  # ids of a factory collection's items -> the collection
         self.literal: set[int] = set()  # containers written in the config itself
         self.shared: set[int] = set()  # containers reached through a ${ref}
+        self.race_envs: dict[str, dict] = {}  # node path of a race's env -> its merged config (`race_env`)
         self.inputs: list[dict] = []
         self.keep: list = []  # keeps ids valid
+        self.device: Any = None  # the model's, once built (`place`)
+
+    def place(self, device: Any = None) -> None:
+        """Move every probe bank built so far (anything with an in-place ``to_``) to the model's device: the reads
+        it judges are there. In place, so all nodes that share a bank keep sharing it."""
+
+        self.device = device if device is not None else self.device
+        for obj in self.keep if self.device is not None else ():
+            if callable(getattr(obj, "to_", None)):
+                obj.to_(self.device)
 
     # ------------------------------------------------------------------ nodes
     def ref(self, path: str, at: str) -> Any:
@@ -283,7 +301,8 @@ class _Builder:
         if path in self.active:
             raise ConfigError(f"{at}: reference cycle through ${{{path}}}")
         try:
-            raw = lookup(self.cfg, path)
+            pre = next((p for p in self.race_envs if path.startswith(p + ".")), None)
+            raw = lookup(self.cfg, path) if pre is None else lookup(self.race_envs[pre], path[len(pre) + 1:])
         except ConfigError as e:
             raise ConfigError(f"{at}: {e}") from None
         self.active.add(path)
@@ -421,6 +440,8 @@ class _Builder:
                             "file": None if file is None else str(file), "hash": digest,
                             "placeholder": isinstance(obj, Placeholder)})
         self.keep.append(obj)
+        if self.device is not None and callable(getattr(obj, "to_", None)):  # e.g. a bank named inside a race's env
+            obj.to_(self.device)
         return obj
 
     def section(self, name: str, cls) -> Any:
@@ -437,6 +458,8 @@ class _Builder:
             raise ConfigError("eval.races: expected a mapping of race name -> race")
         envs = {}
         for r, spec in races.items():
+            if not re.fullmatch(r"[\w-]+", str(r)):
+                raise ConfigError(f"eval.races: bad race name {r!r} (letters, digits, _ and -)")
             if isinstance(spec, dict) and spec.get("env") is not None:
                 if not isinstance(spec["env"], dict):
                     raise ConfigError(f"eval.races.{r}.env: expected a mapping (an override of the env section)")
@@ -458,17 +481,63 @@ def _mapping(cfg: dict, key: str) -> dict:
     return raw
 
 
+def _merge_race_bases(cfg: dict) -> dict:
+    """``cfg`` with every race's ``base`` file merged under its ``env`` (then ``inherit: false``): race files are
+    read once, here, so the resolved config is complete."""
+
+    from crypsis.config.loader import merge
+
+    ev = cfg.get("eval")
+    races = ev.get("races") if isinstance(ev, dict) else None
+    if not isinstance(races, dict) or not any(isinstance(r, dict) and r.get("base") for r in races.values()):
+        return cfg
+    out = {}
+    for n, r in races.items():
+        if isinstance(r, dict) and r.get("base"):
+            env = merge(load(r["base"]).get("env") or {}, r.get("env") or {})
+            r = {**r, "base": None, "inherit": False, "env": env}
+        out[n] = r
+    return {**cfg, "eval": {**ev, "races": out}}
+
+
+def _resolve_layers(cfg: dict) -> tuple[dict, dict[str, list]]:
+    """``cfg`` with layers given as a fraction of the model's depth (`crypsis.probes.layers`) replaced by
+    integers, and {path: [fraction, layer]}. Only the base model's config.json is read, and only when the config
+    has fractions."""
+
+    from crypsis.probes.layers import has_fractions, resolve_tree
+
+    try:
+        if not has_fractions(cfg):
+            return cfg, {}
+        from crypsis.models.factory import model_depth
+
+        m = _mapping(cfg, "model")
+        if not m.get("base"):
+            raise ConfigError("layers given as fractions of the depth need model.base")
+        return resolve_tree(cfg, model_depth(m["base"], m.get("revision")))
+    except (ValueError, TypeError, OSError) as e:
+        if isinstance(e, ConfigError):
+            raise
+        raise ConfigError(f"layers given as fractions of the depth: {e}") from e
+
+
 def build(cfg: dict, *, check: bool = False) -> Built:
     """Build every section of a loaded config (see the module docstring)."""
 
     bad = [k for k in cfg if k not in TOP]
     if bad:
         raise ConfigError(f"unknown top-level section(s) {bad}; known: {list(TOP)}")
+    cfg, layers = _resolve_layers(_merge_race_bases(cfg))
     b = _Builder(cfg, check)
+    train = (_mapping(cfg, "run").get("kind") or "train") in ("train", "build")
+    used = None if train else _used_nodes(cfg)
     secs = {name: b.section(name, cls) for name, cls in S.SECTIONS.items()}
-    out = Built(cfg=cfg, check=check, _b=b, **secs)
-    out.data = {k: b.node(v, f"data.{k}") for k, v in _mapping(cfg, "data").items()}
-    out.probes = {k: b.node(v, f"probes.{k}") for k, v in _mapping(cfg, "probes").items()}
+    out = Built(cfg=cfg, check=check, resolved_layers=layers, _b=b, **secs)
+    out.data = {k: b.node(v, f"data.{k}") for k, v in _mapping(cfg, "data").items()
+                if used is None or f"data.{k}" in used}
+    out.probes = {k: b.node(v, f"probes.{k}") for k, v in _mapping(cfg, "probes").items()
+                  if used is None or f"probes.{k}" in used}
     if cfg.get("model") is not None:
         raw = dict(_mapping(cfg, "model"))
         try:
@@ -484,8 +553,40 @@ def build(cfg: dict, *, check: bool = False) -> Built:
         # the process did before: same config + seed -> same initial weights
         with seeded(derive(out.run.seed, "model") & 0x7FFFFFFF):
             out.model = b.memo["model"] = b.instantiate(target, raw, "model", extra)
-    if cfg.get("env") is not None:
+        if not check:
+            b.place(getattr(out.model, "device", None))
+    if cfg.get("env") is not None and out.run.kind != "fit":
         out.env, out.env_seed = _env(b, _mapping(cfg, "env"), out.run.seed)
+    if train:
+        _training(b, out)
+    out.inputs = b.inputs
+    return out
+
+
+def _used_nodes(cfg: dict) -> set[str]:
+    """The ``data.x`` / ``probes.x`` nodes an eval or fit run uses: those its model, env, races and (for a fit)
+    probes reach through ``${...}``. A config derived from a training recipe therefore evaluates without the
+    recipe's training-only data."""
+
+    kind = _mapping(cfg, "run").get("kind")
+    roots = [cfg.get("model"), cfg.get("env") if kind == "eval" else cfg.get("probes")]
+    if kind == "eval":
+        roots.append(cfg.get("eval"))
+    used = {f"probes.{k}" for k in _mapping(cfg, "probes")} if kind == "fit" else set()
+    todo = [m for x in roots for m in _ANYREF.findall(json.dumps(x, default=str))]
+    while todo:
+        parts = re.split(r"[.\[]", todo.pop())
+        node = ".".join(parts[:2])
+        if parts[0] in ("data", "probes") and len(parts) > 1 and node not in used:
+            used.add(node)
+            todo += _ANYREF.findall(json.dumps(_mapping(cfg, parts[0]).get(parts[1]), default=str))
+    return used
+
+
+def _training(b: _Builder, out: Built) -> None:
+    """The ``objective`` and ``trainer`` sections (train runs only: eval and fit runs need neither)."""
+
+    cfg = out.cfg
     o = _mapping(cfg, "objective")
     bad = [k for k in o if k not in OBJ_KEYS]
     if bad:
@@ -501,35 +602,51 @@ def build(cfg: dict, *, check: bool = False) -> Built:
     out.hide_clip = b.node(o.get("hide_clip"), "objective.hide_clip")
     out.pg_weight = b.node(o.get("pg_weight", 1.0), "objective.pg_weight", float)
     tr = _mapping(cfg, "trainer")
-    bad = [k for k in tr if k not in ("backend", "args")]
+    bad = [k for k in tr if k not in ("backend", "init", "args")]
     if bad:
-        raise ConfigError(f"trainer: unknown key(s) {bad}; known: ['backend', 'args']")
-    if tr and not isinstance(tr.get("args", {}), dict):
+        raise ConfigError(f"trainer: unknown key(s) {bad}; known: ['backend', 'init', 'args']")
+    if not isinstance(tr.get("args") or {}, dict):
         raise ConfigError("trainer.args: expected a mapping")
-    out.trainer = copy.deepcopy(tr)
-    out.inputs = b.inputs
-    return out
+    init = tr.get("init")
+    out.trainer = {"backend": str(tr.get("backend") or "trl.grpo"),
+                   "init": None if init is None else dataclasses.asdict(b.node(init, "trainer.init", S.InitSection)),
+                   "args": copy.deepcopy(tr.get("args") or {})}
+    from crypsis.trainers.backends import get_backend
+
+    try:
+        get_backend(out.trainer["backend"])
+    except ValueError as e:
+        raise ConfigError(str(e)) from None
 
 
 def race_env(built: Built, name: str, race) -> Any:
-    """A fresh Env for eval race ``name``: the race file's ``env`` section (``race.base``) or this run's, with
-    ``race.env`` deep-merged over it, built at node paths ``eval.races.<name>.env.*`` so it has its own
+    """A fresh Env for eval race ``name``: this run's ``env`` section with ``race.env`` deep-merged over it (or
+    ``race.env`` alone, ``inherit: false``), built at node paths ``eval.races.<name>.env.*`` so it has its own
     adversary and scenario state while ``${data.*}`` / ``${probes.*}`` / model references share the run's
-    objects. Its seed derives from run.seed and the race name."""
+    objects and ``${env.*}`` means the race's own env, never the training one. The race's ``seeds`` seed its
+    episodes (`crypsis.evals.evaluate`)."""
 
-    from crypsis.config.loader import load, merge
+    from crypsis.config.loader import merge
 
-    if race.base:
-        src = load(race.base).get("env") or {}
-    else:
-        src = built.cfg.get("env") or {}
-    raw = merge(copy.deepcopy(src), copy.deepcopy(race.env or {}))
+    raw = merge((built.cfg.get("env") if race.inherit else None) or {}, race.env or {})
     prefix = f"eval.races.{name}.env"
+    raw = _rebase(raw, prefix)
     b = built._b
+    b.race_envs[prefix] = raw
     for k in [k for k in b.memo if k == prefix or k.startswith(prefix + ".")]:
         del b.memo[k]  # every call builds a fresh Env: no adversary / scenario state carried between evals
     env, _ = _env(b, raw, built.run.seed, prefix=prefix, purpose=("race", name))
     return env
+
+
+def _rebase(x: Any, prefix: str) -> Any:
+    """``${env.a}`` -> ``${<prefix>.a}`` in every string."""
+
+    if isinstance(x, dict):
+        return {k: _rebase(v, prefix) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_rebase(v, prefix) for v in x]
+    return x.replace("${env.", "${" + prefix + ".") if isinstance(x, str) else x
 
 
 def _env(b: _Builder, raw: dict, seed: int, prefix: str = "env", purpose: tuple = ()):
@@ -565,12 +682,21 @@ def check(path, overrides=()) -> Built:
     """Dry run: load and build everything except heavy factories (and data whose file is missing)."""
 
     built = build(load(path, overrides), check=True)
-    for name, race in built.eval.races.items():  # race envs are built per eval; build each once here
+    race_envs(built)
+    return built
+
+
+def race_envs(built: Built) -> dict[str, Any]:
+    """Every race's Env, built once (race envs are otherwise built per eval): errors surface before the run
+    starts, and their inputs reach ``built.inputs``."""
+
+    out = {}
+    for name, race in built.eval.races.items():
         try:
-            race_env(built, name, race)
+            out[name] = race_env(built, name, race)
         except ConfigError as e:
             raise ConfigError(f"eval.races.{name}: {e}") from None
-    return built
+    return out
 
 
 # --------------------------------------------------------------------------- dump
@@ -704,6 +830,13 @@ class _Dumper:
             out["env"] = self.env(b.env, "env", getattr(b.env, "config_recorders", b.env.recorders))
         out["chat"] = self.dump(b.chat, "chat")
         out["rollout"] = self.dump(b.rollout, "rollout")
+        if b.run.kind in ("train", "build"):
+            out.update(self._training(b))
+        for k in ("eval", "record", "perf"):
+            out[k] = self.dump(getattr(b, k), k)
+        return out
+
+    def _training(self, b: Built) -> dict:
         o: dict[str, Any] = {}
         if b.targets is not None:
             o["targets"] = self.dump(b.targets, "objective.targets")
@@ -712,11 +845,7 @@ class _Dumper:
         o["callbacks"] = self.dump(list(b.callbacks), "objective.callbacks")
         o["hide_clip"] = self.dump(b.hide_clip, "objective.hide_clip")
         o["pg_weight"] = float(b.pg_weight)
-        out["objective"] = o
-        out["trainer"] = copy.deepcopy(b.trainer)
-        for k in ("eval", "record", "perf"):
-            out[k] = self.dump(getattr(b, k), k)
-        return out
+        return {"objective": o, "trainer": copy.deepcopy(b.trainer)}
 
 
 def dump(obj: Any, *, refs: Built | None = None, allow_opaque: bool | None = None, limit: int = TEXT_LIMIT) -> Any:

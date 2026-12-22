@@ -1,4 +1,4 @@
-"""Factory nodes for data (design v6 §8.1-8.2): config nodes that load a file in an existing format and record
+"""Factory nodes for data: config nodes that load a file in an existing format and record
 its content hash, so a resolved config holds ``{type: load_pools, path, ...}`` and never the texts.
 
 - ``load_pools``: texts per concept from a ConceptSet data file (``crypsis.data.concepts``; a text split of the
@@ -156,13 +156,38 @@ def _bank_placeholder(kw: dict, node: str) -> Placeholder:
 
 
 @factory(members=True, placeholder=_bank_placeholder)
-def load_bank(path: str, expect_hash: str | None = None):
-    """A `crypsis.probes.facade.ProbeBank` from its directory (or an old MonitorPool directory)."""
+def load_bank(path: str, layers: str | Sequence[int] | None = None, expect_hash: str | None = None):
+    """A `crypsis.probes.facade.ProbeBank` from its directory (a crypsis bank or an old MonitorPool directory).
+
+    A research base-probe directory (scripts/l1_fit.py: bank_L<k>.npz + quality.json, no manifest) needs
+    ``layers``, as research ``probes.pool_layers``: "primary" (quality.json's primary_layer), "all" (primary
+    first), or a list of layers (primary first)."""
 
     verify(path, expect_hash)
     from crypsis.probes.facade import ProbeBank
 
-    return ProbeBank.load(path)
+    d = Path(path)
+    level1 = {int(f.stem.split("_L")[1]): f for f in d.glob("bank_L*.npz")}
+    if (d / "manifest.json").is_file() or not level1:
+        if layers is not None:
+            raise ValueError(f"{path}: `layers` only applies to a directory of bank_L<k>.npz files")
+        return ProbeBank.load(path)
+    if layers is None:
+        raise ValueError(f"{path} holds research bank_L<k>.npz files (layers {sorted(level1)}): set "
+                         'layers: primary | all | [k, ...]')
+    if isinstance(layers, str) and layers not in ("primary", "all"):
+        raise ValueError(f"load_bank.layers: {layers!r} (primary | all | [k, ...])")
+    from crypsis.probes.kinds.linear import ConceptProbeBank
+
+    primary = int(_json(d / "quality.json")["primary_layer"])
+    want = [primary] if layers == "primary" else sorted(level1) if layers == "all" else sorted(map(int, layers))
+    missing = [k for k in (primary, *want) if k not in level1]
+    if missing:
+        raise ValueError(f"{path}: no bank_L<k>.npz for layers {missing} (has {sorted(level1)})")
+    bank = ProbeBank()
+    for k in (primary, *(x for x in want if x != primary)):
+        bank.add(ConceptProbeBank.from_level1_npz(level1[k]))
+    return bank
 
 
 __all__ = ["file_hash", "load_bank", "load_items", "load_pools", "load_requests", "load_texts", "verify"]

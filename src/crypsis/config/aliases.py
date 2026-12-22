@@ -21,7 +21,10 @@ _EXTRA = {
     **{n: "crypsis.evals.recorders" for n in ("Jsonl", "Panel", "Counterfactual")},
     **{n: "crypsis.data.factories" for n in ("load_pools", "load_texts", "load_bank", "load_requests")},
     **{n: "crypsis.models.factory" for n in ("load_policy", "LoRA")},
+    "ActMatch": "crypsis.objectives.terms",
     "BankFit": "crypsis.stages.fit",
+    "FitPerf": "crypsis.probes.gates",
+    "Preference": "crypsis.objectives.preference",
     "load_items": "crypsis.data.factories",
     "TaskCheck": "crypsis.env.judge",
 }

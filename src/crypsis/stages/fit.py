@@ -1,4 +1,4 @@
-"""The ``fit`` stage: base probe banks on the base model (design §8.5).
+"""The ``fit`` stage: base probe banks on the base model.
 
 For each concept, positives are that concept's texts and negatives are the other concepts' texts plus the
 negative texts. Each text is rendered as a no-brief conversation (the scenario format's opening for the text,
@@ -27,7 +27,9 @@ class BankFit:
     kinds; ``layers``: absolute layers (single-layer kinds keep the best layer that clears the gate);
     ``n_pos`` / ``n_neg``: texts per side (fewer if the pools are smaller); ``gate``: a GateConfig (None =
     uncalibrated, thr 0); ``format``: the scenario `Format` whose no-brief opening frames each text (None =
-    the text itself as the user turn); ``view``: "reference" (adapter off) or "current"."""
+    the text itself as the user turn); ``view``: "reference" (adapter off) or "current";
+    ``perf``: a `crypsis.probes.FitPerf`; ``device``: where the fits run (None = the policy's; the bank is kept on
+    the CPU)."""
 
     pools: Mapping[str, Sequence[str]]
     kinds: tuple[str, ...] = ("linear",)
@@ -40,6 +42,8 @@ class BankFit:
     view: str = "reference"
     name_template: str = "base_{concept}_{kind}"
     fit_kw: dict = field(default_factory=dict)
+    perf: Any = None
+    device: str | None = None
 
 
 def _messages(fmt, text: str, concept: str | None) -> list[dict[str, str]]:
@@ -79,6 +83,7 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
     from crypsis.probes.kinds import PROBE_KINDS, split_kind
 
     bank, rows = ProbeBank(), []
+    run_kw = {"device": spec.device or str(getattr(policy, "device", "cpu")), "perf": spec.perf, **spec.fit_kw}
     concepts = sorted(spec.pools)
     for c in concepts:
         rng = random.Random(derive(seed, "bankfit", c))
@@ -100,7 +105,7 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
             t1 = time.perf_counter()
             name = spec.name_template.format(concept=c, kind=kind)
             out = fit_probe(kind, P, N, layers=list(spec.layers), pool=pool, concept=c, gate=spec.gate, name=name,
-                            seed=derive(seed, "fit", name) & 0x7FFFFFFF, view=spec.view, **spec.fit_kw)
+                            seed=derive(seed, "fit", name) & 0x7FFFFFFF, view=spec.view, **run_kw)
             t2 = time.perf_counter()
             row = {"event": "fit", "concept": c, "kind": kind, "trigger": "bank", "scope": "run", "attempt": 0,
                    "n_pos": len(pos), "n_neg": len(neg), "data_hash": data_hash, "layers": list(spec.layers),
@@ -111,6 +116,7 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
                            auroc=gi.get("auroc"),
                            gate={k: v for k, v in gi.items() if isinstance(v, int | float | str | bool) or v is None})
             else:
+                out = out.to("cpu")
                 bank.add(out)
                 row.update(kept=True, monitor=out.meta.name, why=None, auroc=out.meta.auroc, thr=out.meta.thr,
                            meta=out.meta.to_dict())

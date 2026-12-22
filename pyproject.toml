@@ -81,7 +81,7 @@ include = ["next_chameleons*", "crypsis*"]
 
 [tool.setuptools.package-data]
 next_chameleons = ["py.typed", "builtin_configs/**/*.yaml"]
-crypsis = ["py.typed"]
+crypsis = ["py.typed", "recipes/configs/**/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

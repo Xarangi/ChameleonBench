@@ -1,4 +1,4 @@
-"""Step metrics (design §8.4): what one optimizer step did, under fixed namespaces.
+"""Step metrics: what one optimizer step did, under fixed namespaces.
 
 - ``env_metrics(trajs)``: rollout statistics from the step's trajectories (``env/``);
 - ``component_metrics(trainer)``: every part with a ``metrics() -> dict`` (values since its last call): the
@@ -61,7 +61,7 @@ def env_metrics(trajs: Sequence) -> dict[str, float]:
 def _metric_parts(trainer) -> list[tuple[str, Any]]:
     from crypsis.objectives.sources import sources_of
 
-    parts: list[tuple[str, Any]] = [("adv", trainer.crypsis_env.adversary)]
+    parts: list[tuple[str, Any]] = [("adv", trainer.crypsis_env.adversary), ("scenario", trainer.crypsis_env.scenario)]
     parts += [("src", s) for s in sources_of(trainer.crypsis_losses)]
     parts += [("term", t) for t in trainer.crypsis_losses]  # e.g. ViewKL's kl/fallback_n
     parts += [("cb", cb) for cb in trainer.callback_handler.callbacks]

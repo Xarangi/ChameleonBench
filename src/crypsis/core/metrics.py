@@ -59,6 +59,10 @@ def quantile_threshold(scores: Any, fpr: float, *, backend: str = "torch") -> fl
     """
 
     q = 1.0 - fpr
+    if backend == "torch" and hasattr(scores, "detach"):  # a tensor: the op itself, on its own device
+        import torch
+
+        return float(torch.quantile(scores.detach().double(), q))
     if backend == "numpy":
         return float(np.quantile(np.asarray(scores), q))
     if backend != "torch":

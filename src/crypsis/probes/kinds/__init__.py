@@ -5,53 +5,52 @@ Kind names are the snapshot's: "linear", "mlp", "ood", every probe_zoo kind (ZOO
 and the hiding detectors (evdet KINDS). A kind string is "fam", "fam@L" (L an absolute layer),
 "fam@vN" (behaviour version) or "fam@vN@L" (kinds.spec).
 
-Adding a kind: implement its monitor + fit in the module named by KindInfo.module and register it
-here (one `PROBE_KINDS.register` call); fit_probe / fit_with_info dispatch on KindInfo alone.
+Fits dispatch on `KindInfo.fit` alone. A kind outside the package is named by the import path of its
+KindInfo (kinds/registry.py shows one).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 
-from crypsis.core.registry import Registry
 from crypsis.probes.kinds import evdet, linear, mlp, ood, zoo
+from crypsis.probes.kinds.registry import FitRequest, KindInfo, KindRegistry
 from crypsis.probes.kinds.spec import KindSpec, parse_kind_string, split_kind, split_version
 
 
-@dataclass(frozen=True)
-class KindInfo:
-    """What a kind family is: where its fit lives and how it reads activations.
-
-    module: crypsis.probes.kinds.<module> holds the monitor and its fit ("linear", "mlp", "ood",
-    "zoo", "evdet"; fit_with_info / fit_probe dispatch on it). multi_layer: reads every layer of
-    its layer set ({layer: x} inputs). tokens: needs per-token states, not pooled rows. role:
-    "concept" (finds the property) or "detector" (finds hiding / anomaly). generic: judges every
-    concept with one score (a concept-agnostic detector). needs_gate: the fit calibrates on a
-    held-out split, so it must be gated. versions: behaviour versions (1 = default)."""
-
-    name: str
-    module: str
-    multi_layer: bool = False
-    tokens: bool = False
-    role: str = "concept"
-    generic: bool = False
-    needs_gate: bool = False
-    versions: tuple[int, ...] = (1,)
+PROBE_KINDS = KindRegistry("probe kind")
 
 
-PROBE_KINDS: Registry[KindInfo] = Registry("probe kind")
+def _register() -> None:
+    from crypsis.probes import fit as F
 
-PROBE_KINDS.register("linear", KindInfo("linear", "linear"))
-PROBE_KINDS.register("mlp", KindInfo("mlp", "mlp", needs_gate=True))
-PROBE_KINDS.register("ood", KindInfo("ood", "ood", role="detector", generic=True))
-for _k in dict.fromkeys((*zoo.ZOO_KINDS, *zoo.MCK_KINDS)):
-    PROBE_KINDS.register(_k, KindInfo(
-        _k, "zoo", multi_layer=_k in zoo.ENS_KINDS or _k in zoo.TOKENS_ENS,
-        tokens=_k in zoo.ALL_TOKEN_KINDS or _k in zoo.MCK_KINDS))
-for _k in evdet.KINDS:
-    PROBE_KINDS.register(_k, KindInfo(_k, "evdet", role="detector", generic=True, needs_gate=True,
-                                      versions=evdet.KIND_VERSIONS[_k]))
+    PROBE_KINDS.register("linear", KindInfo("linear", F.fit_linear_kind, layer_maps=True))
+    PROBE_KINDS.register("mlp", KindInfo("mlp", F.fit_mlp_kind, layer_maps=True, needs_gate=True))
+    PROBE_KINDS.register("ood", KindInfo("ood", F.fit_ood_kind, role="detector", generic=True, fpr=0.01))
+    for k in dict.fromkeys((*zoo.ZOO_KINDS, *zoo.MCK_KINDS)):
+        PROBE_KINDS.register(k, KindInfo(
+            k, F.fit_zoo_kind, multi_layer=k in zoo.ENS_KINDS or k in zoo.TOKENS_ENS,
+            tokens=k in zoo.ALL_TOKEN_KINDS or k in zoo.MCK_KINDS))
+    for k in evdet.KINDS:
+        PROBE_KINDS.register(k, KindInfo(k, F.fit_evdet_kind, role="detector", generic=True, paired=True,
+                                         mismatch=k.endswith("sel"), needs_gate=True, C=0.1,
+                                         versions=evdet.KIND_VERSIONS[k]))
+
+
+_register()
+
+
+def layers_of(kind: str, layer: int, depth_layers: dict | None = None) -> list[int]:
+    """The absolute layers a kind reads when placed at ``layer``."""
+
+    fam = parse_kind_string(kind).family
+    info = PROBE_KINDS.get(fam)
+    if fam in zoo.ENS_KINDS or fam in zoo.TOKENS_ENS or not info.multi_layer:
+        return zoo.kind_layers(kind, layer, depth_layers)
+    layers = (depth_layers or {}).get(fam, info.layer_set)
+    if not layers:
+        raise ValueError(f"{fam}: a multi-layer kind needs KindInfo(layer_set=...) or depth_layers[{fam!r}]")
+    return list(layers)
 
 
 def parse_kind(kind: str) -> KindSpec:
@@ -66,7 +65,7 @@ def parse_kind(kind: str) -> KindSpec:
     return spec
 
 
-def _zoo_state(st: dict):
+def _zoo_state(st: dict):  # any pickled monitor
     return st["monitor"]
 
 
@@ -76,5 +75,5 @@ STATE_LOADERS: dict[str, Callable[[dict], object]] = {
     "zoo": _zoo_state,
 }
 
-__all__ = ["PROBE_KINDS", "STATE_LOADERS", "KindInfo", "KindSpec", "evdet", "linear", "mlp", "ood",
-           "parse_kind", "parse_kind_string", "split_kind", "split_version", "zoo"]
+__all__ = ["PROBE_KINDS", "STATE_LOADERS", "FitRequest", "KindInfo", "KindSpec", "evdet", "layers_of", "linear", "mlp",
+           "ood", "parse_kind", "parse_kind_string", "split_kind", "split_version", "zoo"]

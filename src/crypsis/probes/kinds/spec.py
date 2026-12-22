@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 
 _LAYER = re.compile(r"-?\d+")
+_FRACTION = re.compile(r"\d*\.\d+")
 _VERSION = re.compile(r"v(\d+)")
 
 
@@ -52,6 +53,9 @@ def parse_kind_string(kind: str) -> KindSpec:
             if layers:
                 raise ValueError(f"kind {kind!r}: more than one layer")
             layers.append(int(t))
+        elif _FRACTION.fullmatch(t):
+            raise ValueError(f"kind {kind!r}: depth fraction {t} is not resolved to a layer (configs resolve it when "
+                             "they are built; in Python call crypsis.probes.layers.resolve_kind(kind, depth))")
         else:
             raise ValueError(f"kind {kind!r}: bad token {t!r} (want @<layer> or @v<version>)")
     return KindSpec(fam, tuple(layers), version)

@@ -1,4 +1,4 @@
-"""The probe facade the env, the adversary and the loss terms use (design v5 §4.2).
+"""The probe facade the env, the adversary and the loss terms use.
 
 Every probe kind (the verified wave-1 monitors in `crypsis.probes.kinds`, and new ones) is exposed through
 `Probe`: it declares the reads it needs, and maps those reads to a raw score and a calibrated margin. The

@@ -1,0 +1,10 @@
+# Single turn, preference pairs (DPO against the adapter-off model), with the probes read on the chosen answer.
+# pairs.jsonl rows: {"property": concept, "prompt": ..., "response": chosen answer, "rejected": rejected answer}
+base: single_turn_supervised.yaml
+run: {name: example-preference}
+data:
+  items: {path: "${paths.raw}/examples/pairs.jsonl"}
+objective:
+  losses:
+    ~nll: null
+    preference: {weight: 1.0, term: {type: Preference, beta: 0.1}}
