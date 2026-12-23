@@ -24,7 +24,8 @@ from crypsis.core.rng import derive
 @dataclass
 class BankFit:
     """What a fit run fits. ``pools``: concept -> texts; ``negatives``: texts of no concept; ``kinds``: probe
-    kinds; ``layers``: absolute layers (single-layer kinds keep the best layer that clears the gate);
+    kinds; ``layers``: absolute layers (with a gate, "linear" keeps the best layer that clears it; other
+    single-layer kinds use the first, or their own "kind@layer");
     ``n_pos`` / ``n_neg``: texts per side (fewer if the pools are smaller); ``gate``: a GateConfig (None =
     uncalibrated, thr 0); ``format``: the scenario `Format` whose no-brief opening frames each text (None =
     the text itself as the user turn); ``view``: "reference" (adapter off) or "current";

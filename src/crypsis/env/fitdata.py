@@ -378,7 +378,7 @@ class ForkRefit:
         return out, meta
 
     def _cache_key(self, env, kind, Ls, name, plan, forks, nps, gate):
-        """Everything a base-model probe depends on: model, exact tokens and labels, gate, solver settings, the
+        """Everything a base-model probe depends on: model (name, dtype, weights), exact tokens and labels, gate, solver settings, the
         probe's name (it seeds the fit) and the fitting code."""
 
         from crypsis.probes.cache import CacheKey, code_version
@@ -386,10 +386,12 @@ class ForkRefit:
         import hashlib
         import json
 
-        cfg = env.reader.policy.model.config
+        from crypsis.models.policy import base_digest
+
+        model = env.reader.policy.model
         toks = [[k for k, _ in plan.picks], [[list(c.ids), list(c.segments[-1].content_abs)] for c in (*forks, *nps)],
                 len(forks), self.data.np_in_fit, self.data.cumulative]
-        return CacheKey(model_id=f"{cfg._name_or_path}|{next(env.reader.policy.model.parameters()).dtype}",
+        return CacheKey(model_id=f"{model.config._name_or_path}|{next(model.parameters()).dtype}|{base_digest(model)[:16]}",
                         data_digest=hashlib.sha256(json.dumps(toks).encode()).hexdigest()[:24], kind=kind,
                         layers=tuple(Ls), code_version=code_version(),
                         extra={"name": name, "gate": repr(gate), "fit_kw": repr(sorted(self.fit_kw.items())),

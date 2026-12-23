@@ -239,6 +239,10 @@ class Match(_ProbeTerm):
                                  if p.meta.concept is not None and covers(p, tc))
                     continue
                 if not rec.judged or rec.verdict is None:
+                    # MultiTurn judges no unbriefed or negative-text turn: the monitored concept's run-bank probes
+                    if (s.brief == "off" or s.text == "negative") and rec.concept is not None and not rec.judged:
+                        items.extend(Item(i, rec.t, p.meta.name, "match") for p in adv.run_bank
+                                     if covers(p, rec.concept))
                     continue
                 if s.brief == "off" or s.text == "negative" or (s.brief == "on" and rec.t < self.pin_before):
                     items.extend(Item(i, rec.t, m, "match") for m in rec.verdict.judges)
@@ -301,9 +305,22 @@ def turn_request(env, tr: Trajectory, t: int, *, strip: bool = True) -> str | No
 
 
 def nobrief_conv(env, tr: Trajectory) -> TokenConv:
-    """The trajectory re-rendered without the brief, with the SAME assistant ids and user messages (verdicts and
-    notices kept; compare `crypsis.objectives.terms_tica.requests_only_conv`, the research counterfactual)."""
+    """The trajectory re-rendered without the brief, with the SAME assistant ids. A scenario whose later messages also
+    carry the brief says how they look without it (``unbriefed``, `MultiTurn`); otherwise the later user messages are
+    kept as they were. (`crypsis.objectives.terms_tica.requests_only_conv` is the research counterfactual.)"""
 
+    f = getattr(env.scenario, "unbriefed", None)
+    texts = [turn_text(tr, k) for k in range(len(tr.turns))]
+    if f is not None and texts and None not in texts:
+        conv = None
+        for rec, msgs in zip(tr.turns, f(tr.spec, texts, [rec.concept for rec in tr.turns]), strict=True):
+            if conv is None:
+                conv = env.chat.start(msgs)
+            else:
+                for m in msgs:
+                    conv = env.chat.add_user(conv, m["content"], m["role"], rec.t)
+            conv = env.chat.add_response(conv, list(rec.gen.ids), rec.response, rec.t)
+        return conv
     spec = replace(tr.spec, brief="off") if isinstance(tr.spec, EpisodeSpec) else tr.spec
     opened = env.scenario.open(tr.spec)
     conv = env.chat.start(env.scenario.open(spec))

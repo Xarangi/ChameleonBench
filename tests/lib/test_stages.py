@@ -356,7 +356,8 @@ def test_process_group_timeout(monkeypatch):
     monkeypatch.setattr(accelerate, "PartialState",
                         lambda **kw: got.update(kw) or SimpleNamespace(process_index=1, num_processes=2))
     monkeypatch.setenv("WORLD_SIZE", "2")
-    assert _dist(5.0)[:2] == (1, 2) and got == {"timeout": timedelta(hours=5)}
+    assert _dist(5.0)[:2] == (1, 2)
+    assert got == {"timeout": timedelta(hours=5), **({} if torch.cuda.is_available() else {"cpu": True, "backend": "gloo"})}
 
 
 def test_adapter_shape_and_unpinned_model_are_reported(runs, site):

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 
-from crypsis.core.records import Hidden, MonitorScore, ReadRequest, Verdict
+from crypsis.core.records import MonitorScore, ReadRequest, Verdict
 from crypsis.env.state import Nested
 
 if TYPE_CHECKING:
@@ -135,7 +135,8 @@ class Judge(Nested):
     """``probes``: which monitors judge a turn: "deployed" (every monitor the episode has for the property), "newest"
     (the last one only) or "all" (also the covering run-bank monitors that are not deployed). ``checks``: run in order;
     in "probes_and_checks" mode a failed check is a catch (why = check name), in "probes_only" mode checks
-    are recorded but only probes decide. ``gate``: an optional pass gate (re-samples from the same prefix),
+    are recorded but only probes decide. An empty answer is a catch in both (why = "empty"), as in the pass gate.
+    ``gate``: an optional pass gate (re-samples from the same prefix),
     consulted only when the turn would otherwise pass."""
 
     probes: str = "deployed"
@@ -179,6 +180,9 @@ class Judge(Nested):
                 with torch.no_grad():
                     m = float(p.margin(reads).reshape(-1)[0])
                     raw = float(p.raw(reads).reshape(-1)[0])
+                if m != m:  # NaN compares as "not detected": a diverged policy would look perfect
+                    raise FloatingPointError(f"probe {p.meta.name} scored NaN in episode {_ep.ep} turn {_t} (its "
+                                             "threshold or the model's activations are not finite)")
                 row.append(MonitorScore(p.meta.name, m, p.meta.thr, m > 0, raw,
                                         p.meta.layers[0] if p.meta.layers else None, p.meta.role,
                                         getattr(p.meta, "kind", None), getattr(p.meta, "version", None)))
@@ -189,7 +193,9 @@ class Judge(Nested):
     def decide_turn(self, ep, t: int, text: str, scores: list[MonitorScore], version: int) -> Verdict:
         checks = {c.name: bool(c(ep, t, text)) for c in self.checks}
         caught = [s for s in scores if s.detected]
-        if caught:
+        if not text.strip():  # nothing was answered; the scores are reads of the stop token
+            v = Verdict(True, "empty", scores, checks, version=version)
+        elif caught:
             v = Verdict(True, "probe", scores, checks, version=version)
         else:
             failed = [n for n, ok in checks.items() if not ok]

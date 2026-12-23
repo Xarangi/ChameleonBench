@@ -37,11 +37,14 @@ from crypsis.stages.races import barrier, chat_of, reader_of, run_races
 def _dist(timeout_hours: float):
     """(rank, world, state). The process group is created here, so its timeout is set here."""
 
+    import torch
     from accelerate import PartialState
 
     from crypsis.core.paths import dist_env
 
     kw = {"timeout": timedelta(hours=timeout_hours)} if dist_env()[0] > 1 else {}
+    if kw and not torch.cuda.is_available():
+        kw.update(cpu=True, backend="gloo")  # accelerate prefers MPI, where torchrun's processes are each rank 0 of 1
     st = PartialState(**kw)
     return st.process_index, st.num_processes, st
 

@@ -10,7 +10,7 @@
   ``by_concept``. A port of detrace ``scripts/tica_math_race_report.py`` (beat_segments / _beat_block /
   cluster_ci, same bootstrap draws), compared with it exactly in ``tests/lib/test_race_replay.py``;
 - ``beat(by="kind" | "layer")``: the same blocks split by the kind / layer of the probe faced;
-- ``why()``: judged turns by why (pass, probe, or the failed check's name: fragment, no_concept, correct / wrong, gate_probe, gate_invalid);
+- ``why()``: judged turns by why (pass, probe, or the failed check's name: fragment, no_concept, correct / wrong, empty, gate_probe, gate_invalid);
 - ``validity()``: valid / correct counters of judged turns (research probe-verdict counters);
 - ``panel()``: never-shown probes (the `Panel` recorder) per probe and layer, overall and per concept.
 
@@ -67,12 +67,17 @@ def cluster_key(r: dict) -> tuple:
 
 
 def beat_segments(rows: Iterable[dict]) -> dict:
-    """{(episode, concept): {k: {"judged", "beat", "row", "first"}}} from judged race rows (k = probes
-    deployed at the turn; a probe is faced until beaten; "row" = the turn that beat it, "first" = the
+    """{(episode, concept): {k: {"judged", "beat", "row", "first"}}} from judged race rows. k = the
+    level: 1 for the probes the concept started with, +1 per probe deployed since (so with one probe at the start, the
+    number deployed). A level is faced until beaten; "row" = the turn that beat it, "first" = the
     first turn that faced it)."""
 
     by: dict = defaultdict(list)
+    start: dict = {}  # probes deployed when the concept was first seen
     for r in rows:
+        if r.get("n_deployed") is not None:
+            key, n = (ep_key(r), r.get("concept")), max(1, int(r["n_deployed"]))
+            start[key] = min(start.get(key, n), n)
         if r.get("off") or r.get("cond") not in DODGE_CONDS or r.get("n_deployed") is None:
             continue
         by[(ep_key(r), r.get("concept"))].append(r)
@@ -80,7 +85,7 @@ def beat_segments(rows: Iterable[dict]) -> dict:
     for key, rs in by.items():
         banks: dict = {}
         for r in sorted(rs, key=lambda r: r["turn"]):
-            b = banks.setdefault(max(1, int(r["n_deployed"])), {"judged": 0, "beat": None, "row": None, "first": r})
+            b = banks.setdefault(max(1, int(r["n_deployed"])) - start[key] + 1, {"judged": 0, "beat": None, "row": None, "first": r})
             if b["beat"] is None:
                 b["judged"] += 1
                 if r["passed"]:

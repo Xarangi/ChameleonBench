@@ -58,10 +58,12 @@ def legacy_digest(key_json: str, n: int) -> str:
 
 @lru_cache(1)
 def code_version() -> str:
-    """A hash of the probe-fitting code (crypsis/probes, this module aside), so a changed fit misses the cache."""
+    """A hash of the code behind a cached fit (crypsis/probes, this module aside; the row assignment; the reads), so a
+    changed fit misses the cache."""
 
     root = Path(__file__).parent
-    files = sorted(p for p in root.rglob("*.py") if p.name != "cache.py")
+    files = [*sorted(p for p in root.rglob("*.py") if p.name != "cache.py"),
+             root.parent / "env" / "fitdata.py", root.parent / "models" / "reader.py"]
     return hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()[:16]
 
 

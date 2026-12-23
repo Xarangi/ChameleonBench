@@ -88,6 +88,13 @@ crypsis sets `output_dir`, `report_to`, `logging_steps` and `seed` in the TRL ar
 - Each rank saves and restores its own crypsis state with every checkpoint. A resume needs the same number of
   ranks, and skips a checkpoint that lacks a rank's file.
 
+**Stopping early (Slurm):** a training run that gets SIGTERM saves at the end of the current step and stops; continue
+it with `--resume`.
+- Slurm's own warning comes about 30 s before the kill, which is less than one step at 4B. Ask for more with
+  `#SBATCH --signal=B:TERM@600`.
+- That signal reaches only the batch shell. The script must pass it to the `python -m crypsis` processes, not to
+  `accelerate launch`, which kills its workers 30 s after a SIGTERM. `scripts/slurm/crypsis_narval.sh` shows how.
+
 **Races** (`eval.races.<name>`), in training runs and eval runs alike:
 - The race's env is the run's `env` with the race's `env` merged over it. `~name: null` drops an inherited part,
   and `${env.*}` inside it means the race's own env. `base: <file>` uses another config's `env` instead of the
@@ -97,6 +104,10 @@ crypsis sets `output_dir`, `report_to`, `logging_steps` and `seed` in the TRL ar
 - `seeds` is the race's own list and does not depend on `run.seed`. `batch` affects which episodes are drawn.
 - In a training run a race uses the live model. In an eval run, `checkpoints` lists what to race; without it the
   configured model is raced, and a fresh LoRA adapter is refused.
+- Beat rates are per level. `probe_1` is whatever a concept starts with, and each probe added by a refit is one more level. With `OnCatch` a
+  refit also closes the current level as unbeaten, often after one turn, so do not compare its per-level beat rates
+  with those of a race that refits only after a pass.
+- An empty answer counts as a catch (`why: empty`). A NaN probe score stops the run with an error.
 
 **Layers** can be written as a fraction of the model's depth, anywhere a config names a layer: `layers: [0.25, 0.5]`,
 `"linear@0.3"`. They become integers before anything is built, from the model's `config.json`. The run records and

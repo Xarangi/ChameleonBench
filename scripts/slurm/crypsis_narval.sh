@@ -6,6 +6,7 @@
 #SBATCH --mem=64G
 #SBATCH --time=01:00:00
 #SBATCH --output=/scratch/sneheel/m/crypsis/logs/%x-%j.out
+#SBATCH --signal=B:TERM@600
 
 # crypsis on Narval (mirror root /scratch/sneheel/m). Usage, from the Narval login node:
 #   sbatch [resources] crypsis_narval.sh python -m crypsis run CONFIG k=v ...
@@ -35,8 +36,21 @@ TT=$M/crypsis/triton_q35t29.tar
 n0=$(find "$TRITON_CACHE_DIR" -type f | wc -l)
 echo "host $(hostname)  gpus $(nvidia-smi -L 2>/dev/null | wc -l)  node $(command -v node)  cmd: $*"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
-"$@"
-rc=$?
+# Slurm's warning (600 s before the limit, or scancel --signal=TERM --batch) goes to the crypsis processes themselves:
+# they save at the next step end. Not to the accelerate launcher, which kills its workers 30 s after a SIGTERM.
+tree() { local c; for c in $(pgrep -P "$1"); do echo "$c"; tree "$c"; done; }
+forward() {
+  local p n=0
+  for p in $(tree $$); do
+    if { tr "\0" " " < "/proc/$p/cmdline"; } 2>/dev/null | grep -qE '^[^ ]*python[0-9.]* (-[a-zA-Z] )*-m crypsis '; then kill -TERM "$p" && n=$((n + 1)); fi
+  done
+  echo "SIGTERM at $(( $(date +%s) - t0 ))s: passed on to $n crypsis process(es)"
+}
+trap forward TERM
+"$@" &
+job=$!
+wait $job; rc=$?
+while kill -0 $job 2>/dev/null; do wait $job; rc=$?; done  # a trapped signal ends wait early
 if [ "$(find "$TRITON_CACHE_DIR" -type f | wc -l)" -gt "$n0" ]; then
   tar -cf "$TT.tmp.$SLURM_JOB_ID" -C "$TRITON_CACHE_DIR" . && mv -f "$TT.tmp.$SLURM_JOB_ID" "$TT"
 fi

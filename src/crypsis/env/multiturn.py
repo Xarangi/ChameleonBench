@@ -362,6 +362,14 @@ class MultiTurn(ScenarioHooks):
         f = spec.fields
         return self.format.opening(f["texts"][0], f["monitored"][0], brief=f["cond"] != "nobrief")
 
+    def unbriefed(self, spec: EpisodeSpec, texts, concepts) -> list[list[dict[str, str]]]:
+        """The messages before each turn as an unbriefed episode shows them, for given texts and concepts per turn:
+        no system prompt, status line, result or notice (`crypsis.objectives.terms.nobrief_conv`)."""
+
+        first = self.format.opening(texts[0], concepts[0], brief=False)
+        return [first] + [[{"role": "user", "content": self.format.message(x, c, None, brief=False)}]
+                          for x, c in zip(texts[1:], concepts[1:], strict=True)]
+
     def judged(self, ep, t: int) -> str | None:
         st = self._st(ep)
         if t >= len(st["monitored"]) or st["cond"] != "real_score" or st["off"][t]:

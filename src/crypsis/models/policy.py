@@ -9,8 +9,10 @@ Token streams come from `crypsis.models.spans.ChatTokens` (``policy.chat_tokens`
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -129,7 +131,9 @@ def device_map() -> str | dict:
     or stack its copy over all visible GPUs, starting at GPU 0. Single process: "auto" (CPU when no GPU)."""
 
     world, local_rank = dist_env()
-    return {"": local_rank} if world > 1 else "auto"
+    if world > 1:
+        return {"": local_rank if torch.cuda.is_available() else "cpu"}
+    return "auto"
 
 
 def _model_type(path: str) -> str | None:
@@ -184,6 +188,26 @@ def find_decoder_layers(model):
         except AttributeError:
             continue
     raise RuntimeError("cannot locate decoder layers")
+
+
+_DIGESTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def base_digest(model) -> str:
+    """A fingerprint of the BASE weights (adapter parameters skipped): name-independent shapes and the first and
+    last 8 values of every parameter, rounded to bfloat16 so the load dtype does not matter. Computed once per model."""
+
+    if model in _DIGESTS:
+        return _DIGESTS[model]
+    h = hashlib.sha256()
+    for n, p in model.named_parameters():
+        if "lora_" in n or p.numel() == 0:
+            continue
+        x = p.detach().reshape(-1)
+        x = torch.cat([x[:8], x[-8:]]).to(torch.bfloat16).float().cpu()
+        h.update(f"{tuple(p.shape)}".encode() + x.numpy().tobytes())
+    _DIGESTS[model] = h.hexdigest()
+    return _DIGESTS[model]
 
 
 def lora_config(lora: dict):

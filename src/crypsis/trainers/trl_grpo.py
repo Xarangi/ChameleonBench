@@ -7,6 +7,7 @@ import dataclasses
 import json
 from pathlib import Path
 
+from crypsis.core.paths import dist_env
 from crypsis.core.rng import derive
 
 
@@ -23,6 +24,8 @@ def trl_args(built, output_dir: str, **override):
                 seed=derive(built.run.seed, "trl") & 0x7FFFFFFF, **override)
     if args.get("bf16") is None:  # TRL would turn autocast on for the training reads only, not the judge's or evals'
         args["bf16"] = False
+    if args.get("use_cpu") and dist_env()[0] > 1:
+        args.setdefault("ddp_backend", "gloo")  # as `stages.runner._dist` chose
     # crypsis read losses need no group-relative advantage: with pg_weight 0, one generation per slot is valid and
     # TRL's runtime handles it (reward std over a group of 1), but GRPOConfig's validation refuses it
     ng = int(args.get("num_generations", 8))
@@ -72,11 +75,13 @@ def check(built) -> None:
 
 
 def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, init=None):
+    import torch
     from transformers import TrainerCallback
 
     from crypsis.runs import RunCallback, RunRecorder
     from crypsis.stages.checkpoints import newest_complete
     from crypsis.stages.races import bind_env, record_cfg, run_races
+    from crypsis.stages.runner import Preempted
     from crypsis.trainers.trainer import make_trainer
 
     policy, env = built.model, built.env
@@ -99,17 +104,37 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
     class Control(TrainerCallback):
         """``trainer.init`` state once the optimizer exists; periodic races (``eval.every``) and the SIGTERM stop
         at step ends. A step that is also saved is saved first, so a race that fails loses no training; resuming
-        from that checkpoint runs the races it still lacks."""
+        from that checkpoint runs the races it still lacks. A stop during a race whose step is saved ends the race
+        at once; an unsaved step's race runs to its end first, so that the step can be saved."""
 
-        def races(self, state, **kw):
+        stopping = False  # agreed between the processes at each step end
+
+        def agree(self) -> bool:
+            """Whether any process got the signal: they may get it on different sides of a step end."""
+
+            asked = stop is not None and stop.requested
+            if world > 1:
+                flag = torch.tensor([float(asked)], device=tr.accelerator.device)
+                asked = bool(tr.accelerator.reduce(flag, "sum").item() > 0)
+                if asked and stop is not None:
+                    stop.requested = True  # every process records the session as preempted
+            return asked
+
+        def races(self, state, saved=True, **kw):
             every, step = built.eval.every, state.global_step
             if not (every and built.eval.races and step and step % every == 0):
                 return
             was = policy.model.training
             policy.model.eval()
+            if stop is not None and saved:
+                stop.soft = False
+                if stop.requested:  # since the step end
+                    raise Preempted("signal before a race")
             try:
                 run_races(built, policy, rd, session, rank, world, step=step, callback=cb, **kw)
             finally:
+                if stop is not None:
+                    stop.soft = True
                 policy.model.train(was)
 
         def on_train_begin(self, args, state, control, **kw):
@@ -120,15 +145,16 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
                 self.races(state, missing_only=True)
 
         def on_step_end(self, args, state, control, **kw):
-            if stop is not None and stop.requested:
+            self.stopping = self.agree()
+            if self.stopping:
                 control.should_save = True
                 control.should_training_stop = True
             if not control.should_save:  # else on_save
-                self.races(state)
+                self.races(state, saved=False)
             return control
 
         def on_save(self, args, state, control, **kw):
-            if stop is None or not stop.requested:
+            if not self.stopping:
                 self.races(state)
 
     r = built.rollout

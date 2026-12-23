@@ -120,7 +120,7 @@ class BasePanel:
         if fitter is None:
             raise ValueError("BasePanel needs Adversary(fit=ForkRefit(...)) or its own fit=")
         if key not in self._cache:
-            _, message = env.scenario.fork(ep, 0, after=False, opening=True)
+            _, message = env.scenario.fork(ep, 0, after=False, opening=True, prop=prop)
             rng = env.streams.get("panel", prop, kind)
             probe, events = fitter.fit(env, adv, ep, prop, prefix=None, message=message, turn=0,
                                        name=f"panel:{prop}:{kind}", rng=rng, read_view="reference", kind=kind,
@@ -131,6 +131,7 @@ class BasePanel:
             probe = self._cache.get(key, fitter, env)
         if probe is None:
             return self.fallback.deploy(env, adv, ep, prop)
+        probe.meta.context["trigger"] = "panel"  # also when loaded from a cache, or first fit by a loss term
         return [probe]
 
     def state_dict(self) -> dict:

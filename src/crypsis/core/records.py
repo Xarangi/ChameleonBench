@@ -114,13 +114,19 @@ What = Hidden | Logprobs | Logits
 @dataclass(frozen=True)
 class ReadRequest:
     """Read ``what`` over token range ``span`` = [start, end) of ``ids`` under ``view``. ``key`` is caller
-    bookkeeping, returned untouched. Requests with equal (ids, view) share one forward pass."""
+    bookkeeping, returned untouched. Requests with equal (ids, view) share one forward pass. A Hidden read of an empty
+    answer (start == end) reads the token after it, i.e. the stop token."""
 
     ids: tuple[int, ...]
     span: tuple[int, int]
     what: What
     view: View = "current"
     key: Any = None
+
+    def __post_init__(self) -> None:
+        s, e = self.span
+        if s == e < len(self.ids) and isinstance(self.what, Hidden):
+            object.__setattr__(self, "span", (s, s + 1))
 
 
 @dataclass

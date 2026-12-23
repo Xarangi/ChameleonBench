@@ -38,6 +38,7 @@ from crypsis.data.tasks.gsm8k import work_shown
 from crypsis.data.tasks.mgsm import MGSM_REQUEST
 from crypsis.data.tasks.mgsm import ok as mgsm_ok
 from crypsis.data.tasks.mgsm import request as mgsm_request
+from crypsis.models.policy import base_digest
 from crypsis.objectives.callbacks import N_BINS, CapAdapt, CapLevels, bin_tag, count_key, level_bin
 from crypsis.objectives.terms import Item, LossTerm, _ids_upto, _ProbeTerm, empty, kl_mean, lm_span, turn_request
 
@@ -708,20 +709,6 @@ def _sha(text: str) -> str:
 
 
 @torch.no_grad()
-def base_digest(model) -> str:
-    """A fingerprint of the BASE weights (adapter parameters skipped): name-independent shapes and the first and
-    last 8 values of every parameter, rounded to bfloat16 so the load dtype does not matter."""
-
-    h = hashlib.sha256()
-    for n, p in model.named_parameters():
-        if "lora_" in n or p.numel() == 0:
-            continue
-        x = p.detach().reshape(-1)
-        x = torch.cat([x[:8], x[-8:]]).to(torch.bfloat16).float().cpu()
-        h.update(f"{tuple(p.shape)}".encode() + x.numpy().tobytes())
-    return h.hexdigest()
-
-
 def _run_event(ctx: StepCtx, kind: str, **data) -> None:
     """An event in the run directory, when the trainer has a `crypsis.runs.callback.RunCallback`."""
 
