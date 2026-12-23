@@ -15,6 +15,7 @@ import yaml
 
 pytest.importorskip("trl")
 
+import crypsis  # noqa: E402
 from crypsis.cli import main  # noqa: E402
 from crypsis.config import ConfigError, build, load  # noqa: E402
 from crypsis.data.tasks.graded import CONCEPT  # noqa: E402
@@ -24,6 +25,7 @@ from .conftest import load_tokenizer, make_tiny_lm  # noqa: E402
 
 GATE = {"type": "GateConfig", "min_auroc": 0.0, "min_tpr_np": 0.0, "min_tpr_ic": 0.0, "cv_folds": 0, "fpr": 0.1}
 MATH = CONCEPT["gsm8k"]
+EXAMPLES = Path(crypsis.__file__).parent / "recipes/configs/examples"
 
 
 @pytest.fixture(scope="module")
@@ -183,6 +185,24 @@ def test_example_eval_needs_no_training_sections(site, bank, tmp_path):
     cfg = load("tica/k03q.yaml", ["run.kind=eval"])
     b = build(cfg, check=True)
     assert b.env is not None and not b.loss_table and "gsm_pool" not in b.data and "pools" in b.data
+
+
+@pytest.mark.parametrize("name", sorted(p.stem for p in EXAMPLES.glob("[!_]*.yaml")))
+def test_check_needs_no_data(tmp_path, monkeypatch, name):
+    """`crypsis check` passes on every example as shipped, on a machine with neither data nor probes."""
+
+    from crypsis.stages.runner import check
+
+    monkeypatch.setenv("CRYPSIS_RAW", str(tmp_path / "raw"))
+    monkeypatch.setenv("CRYPSIS_RUNS", str(tmp_path / "runs"))
+    check(f"examples/{name}.yaml")
+
+
+def test_check_with_data_but_no_bank(site, tmp_path):
+    p = tiny(site, "single_turn_grpo", tmp_path, bank=tmp_path / "not_fitted_yet")
+    from crypsis.stages.runner import check
+
+    check(p)
 
 
 def test_check_validates_gpu_args_on_a_cpu_node(site, bank, tmp_path):

@@ -13,7 +13,9 @@ smoke layer were removed (they live on `archive/paper-replication` and
 - `configs/tica/` (+ copy in `src/next_chameleons/builtin_configs/tica/`, kept in sync
   by `scripts/sync_builtin_configs.sh`; enforced by `tests/test_config_sync.py`).
 - `scripts/tica*.py`, `build_*.py`, `diag_*.py`, `l1_*.py`; `scripts/slurm/{tica,tamia}_*.sh`.
-- `docs/library-plan.md`, `docs/lib-agent-brief.md`: plan for the `crypsis` library (branch `lib`).
+- `src/crypsis/`: the library for new experiments; guide `docs/crypsis-usage.md`, configs `configs/crypsis/`, tests
+  `tests/lib/` (run with `sbatch scripts/slurm/crypsis_tests.sh`).
+- `docs/library-plan.md`, `docs/lib-agent-brief.md`: the original plan for `crypsis`.
 - `REPLICATION.md`, `docs/tica*`: TICA runs and recipes.
 
 ## Guardrails

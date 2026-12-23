@@ -156,7 +156,9 @@ def problems(env) -> list[str]:
                 out.append(f"reward term {t.name!r} reads check {t.check!r}, not a judge check ({names})")
             if isinstance(t, Evade) and t.needs is not None and t.needs not in names:
                 out.append(f"reward term {t.name!r} needs check {t.needs!r}, not a judge check ({names})")
-        if isinstance(sc, SingleTurn) and not any(it.get("property") for it in sc.items):
+        # (a list: in a dry run without the data file the items are a placeholder)
+        if isinstance(sc, SingleTurn) and isinstance(sc.items, list | tuple) \
+                and not any(it.get("property") for it in sc.items):
             out.append("no SingleTurn item has a 'property' (the concept the probes watch), so no turn is judged and "
                        "every reward is 0")
     if adv is not None and isinstance(adv.initial, BaseBank) and isinstance(sc, SingleTurn):
