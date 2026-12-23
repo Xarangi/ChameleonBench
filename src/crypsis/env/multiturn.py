@@ -415,6 +415,7 @@ class MultiTurn(ScenarioHooks):
         st["pair"][t] = pair
         rec.off = bool(st["off"][t])
         rec.cond, rec.concept, rec.tail = st["cond"], st["monitored"][t], bool(st["tail"][t])
+        rec.text = st["texts"][t]
         rec.extra["mt"] = {"shown": pair, "budget": act}  # recorder-only display facts
 
     @staticmethod

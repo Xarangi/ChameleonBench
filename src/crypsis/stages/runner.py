@@ -88,7 +88,7 @@ def _resolve_init(built, root, resume, world: int = 1) -> None:
                              f"has {world} (each process's Env state is its own); use the same number, or state: false")
         file, digest = str(built.init.path), built.init.digest()
     except FileNotFoundError:
-        if resume is None or newest_complete(Path(resume) / "checkpoints") is None:
+        if resume is None or newest_complete(Path(resume) / "checkpoints", world) is None:
             raise
         from crypsis.runs import RunDir
 
@@ -116,7 +116,7 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
         text = Path(config_path).read_text() if config_path and Path(str(config_path)).is_file() else None
     hours = (cfg.get("perf") or {}).get("dist_timeout_hours")
     rank, world, state = _dist(PerfSection.dist_timeout_hours if hours is None else float(hours))
-    built = C.build(cfg, check=check_only)
+    built = C.build(cfg, check=check_only, resolved=resume is not None)
     validate(built)
     if not check_only:
         _resolve_init(built, root if resume is None else Path(resume).resolve().parent, resume, world)
@@ -226,10 +226,11 @@ def stage_train(built, rd, session, rank, world, *, resume: bool = False, stop: 
                                                        init=built.init)
 
 
-def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
+def stage_eval(built, rd, session, rank, world, *, root=None, resume: bool = False) -> dict:
     """Races on the configured model, or, for races with ``checkpoints``, on each checkpoint's adapter loaded
     into the one built model (same LoRA shape required): one base model in memory for any number of
-    checkpoints. ``base`` is the model without an adapter. Each checkpoint's adapter hash is recorded."""
+    checkpoints. ``base`` is the model without an adapter. A resume runs
+    the races that have no summary yet. Each checkpoint's adapter hash is recorded."""
 
     from crypsis.runs.manifest import dir_hash
     from crypsis.stages.checkpoints import resolve_checkpoint
@@ -239,7 +240,7 @@ def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
     out = {}
     if plain:
         built.eval.races = plain
-        out["model"] = run_races(built, built.model, rd, session, rank, world)
+        out["model"] = run_races(built, built.model, rd, session, rank, world, missing_only=resume)
     specs = list(dict.fromkeys(c for r in races.values() for c in r.checkpoints))
     for spec in specs:
         if spec == "base":
@@ -252,7 +253,7 @@ def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
             rd.event("checkpoint_eval", checkpoint=spec, path=str(ck) if ck else None,
                      adapter_hash=dir_hash(ck) if ck else None)
         built.eval.races = {n: r for n, r in races.items() if spec in r.checkpoints}
-        out[tag] = run_races(built, built.model, rd, session, rank, world, tag=tag)
+        out[tag] = run_races(built, built.model, rd, session, rank, world, tag=tag, missing_only=resume)
     built.eval.races = races
     return out
 
@@ -322,7 +323,7 @@ def run(config_path=None, overrides=(), *, resume=None, root=None):
     kind, stop = built.run.kind, Stop()
     stages = {"fit": lambda: stage_fit(built, rd, k, rank, world),
               "train": lambda: stage_train(built, rd, k, rank, world, resume=resume is not None, stop=stop),
-              "eval": lambda: stage_eval(built, rd, k, rank, world, root=root)}
+              "eval": lambda: stage_eval(built, rd, k, rank, world, root=root, resume=resume is not None)}
     if kind not in stages:
         rd.end_session("failed", exc=ValueError(f"run.kind {kind!r} has no stage"))
         raise ValueError(f"run.kind {kind!r}: no stage (fit | train | eval)")

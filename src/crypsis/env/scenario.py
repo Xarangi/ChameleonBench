@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 class Scenario(Protocol):
     def sample(self, n: int, rng: random.Random, *, group: int = 1, prefix: str = "ep") -> list[EpisodeSpec]:
         """``n`` specs; with ``group`` = K, each drawn spec is repeated K times (same spec, own episode id). Called
-        several times per batch in training (once per group, each with its own ``rng``) and once in an evaluation:
+        several times per batch in training (once per group, each with its own ``rng``) and once per batch in an evaluation:
         what should change from batch to batch belongs in an optional ``on_batch_end(env)``, not in a count of calls."""
         ...
 

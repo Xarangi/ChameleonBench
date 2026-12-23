@@ -301,6 +301,10 @@ class Adversary:
                 "own_fits": [part_state(f, "a part's own fit") for f in self.fitters() if f is not self.fit]}
 
     def load_state_dict(self, st: dict[str, Any]) -> None:
+        off = [p.meta.name for p in st["run_bank"] if tuple(getattr(p.meta, "views", ())) == ("reference",)]
+        if off:  # a BankFit bank from before 2026-12-22: `load_bank` repairs the file, but not a run's saved copy
+            raise ValueError(f"this checkpoint's probes read the model without its adapter ({off[:3]}...), so hiding from "
+                             "them trained nothing. Start a new run from it instead: trainer.init with state: false")
         self.run_bank[:] = list(st["run_bank"])
         self.standing = dict(st.get("standing", {}))
         self._by_name = {p.meta.name: p for p in (*self.run_bank, *self.standing.values())}

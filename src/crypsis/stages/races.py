@@ -40,6 +40,10 @@ def bind_env(env, built, policy):
         for f in env.adversary.fitters():
             if hasattr(f, "cache"):
                 f.cache = ProbeCache(built.perf.probe_cache)
+    if built.record.text == "none":  # a trigger's window of past conversations stays out of checkpoints
+        for trig in getattr(env.adversary, "refit", None) or ():
+            if hasattr(trig, "save_items"):
+                trig.save_items = False
     return env
 
 
@@ -50,7 +54,7 @@ def barrier(world: int) -> None:
         PartialState().wait_for_everyone()
 
 
-def summarize(res) -> dict:
+def summarize(res, quote_errors: bool = True) -> dict:
     """`Results.summary()` (beat blocks for multi-turn races, pass rates for single-turn ones, why, validity,
     per-check rates) plus beat by concept for multi-turn races. A failing table is recorded as an error and
     never loses the episodes' records."""
@@ -60,7 +64,7 @@ def summarize(res) -> dict:
         if "beat" in out:
             out["beat_by_concept"] = res.beat(by="concept")
     except Exception as e:  # noqa: BLE001
-        out = {"error": repr(e)}
+        out = {"error": repr(e) if quote_errors else type(e).__name__}
     return json.loads(json.dumps(out, default=str))
 
 
@@ -88,7 +92,7 @@ def run_races(built, policy, rd, session, rank, world, *, tag: str | None = None
                            batch=race.batch, max_new=race.max_new, temperature=race.temperature)
             rec.close()
             summ = {"race": name, "tag": tag, "step": step, "episodes": race.episodes, "seeds": list(race.seeds),
-                    **summarize(res)}
+                    **summarize(res, rd.quote_errors)}
             write_text_atomic(d.path / "summary.json", json.dumps(summ, indent=1, default=str))
             if callback is not None:
                 callback.log_eval(name, summ, step=step, path=str(d.path))  # event + mirror

@@ -522,8 +522,10 @@ def _resolve_layers(cfg: dict) -> tuple[dict, dict[str, list]]:
         raise ConfigError(f"layers given as fractions of the depth: {e}") from e
 
 
-def build(cfg: dict, *, check: bool = False) -> Built:
-    """Build every section of a loaded config (see the module docstring)."""
+def build(cfg: dict, *, check: bool = False, resolved: bool = False) -> Built:
+    """Build every section of a loaded config (see the module docstring). ``resolved``: ``cfg`` is a run's resolved
+    config, which already leaves out the nodes an eval or fit does not use: all of it is built. (A plain value under
+    ``data`` is written out where it was used, so nothing refers to its node any more.)"""
 
     bad = [k for k in cfg if k not in TOP]
     if bad:
@@ -531,7 +533,7 @@ def build(cfg: dict, *, check: bool = False) -> Built:
     cfg, layers = _resolve_layers(_merge_race_bases(cfg))
     b = _Builder(cfg, check)
     train = (_mapping(cfg, "run").get("kind") or "train") in ("train", "build")
-    used = None if train else _used_nodes(cfg)
+    used = None if train or resolved else _used_nodes(cfg)
     secs = {name: b.section(name, cls) for name, cls in S.SECTIONS.items()}
     out = Built(cfg=cfg, check=check, resolved_layers=layers, _b=b, **secs)
     out.data = {k: b.node(v, f"data.{k}") for k, v in _mapping(cfg, "data").items()
@@ -899,7 +901,12 @@ def user_modules(resolved: Any) -> dict[str, Path]:
                 obj = resolve(n)
             except LookupError:
                 continue
-            mod = sys.modules.get(getattr(obj, "__module__", None) or "") if not isinstance(obj, types.ModuleType) else obj
+            if isinstance(obj, types.ModuleType):
+                mod = obj
+            elif hasattr(obj, "__qualname__"):  # a class or function
+                mod = sys.modules.get(getattr(obj, "__module__", None) or "")
+            else:  # an instance (e.g. a KindInfo) carries its class's module: take the import path's
+                mod = sys.modules.get(n.split(":")[0] if ":" in n else n.rpartition(".")[0])
         f = getattr(mod, "__file__", None)
         if f and mod.__name__.split(".")[0] != "crypsis" and "site-packages" not in f and f.endswith(".py"):
             out[mod.__name__] = Path(f)

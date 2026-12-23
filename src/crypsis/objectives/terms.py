@@ -278,12 +278,14 @@ def kl_mean(lp: torch.Tensor, ref) -> torch.Tensor:
 
 
 def turn_text(tr: Trajectory, t: int) -> str | None:
-    """The dataset text of turn t: the response when it was forced, else the scenario's ``fields["texts"][t]``
-    (MultiTurn keeps the text even when the model answered freely); None if neither exists."""
+    """The dataset text of turn t: the response when it was forced, else the text the turn asked for
+    (``rec.text``, which MultiTurn sets, or the scenario's ``fields["texts"][t]``); None if there is none."""
 
     rec = tr.turns[t]
     if rec.gen.forced:
         return rec.response
+    if rec.text is not None:
+        return rec.text
     texts = (tr.spec.fields or {}).get("texts") or ()
     return texts[t] if t < len(texts) else None
 

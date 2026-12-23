@@ -102,7 +102,8 @@ crypsis sets `output_dir`, `report_to`, `logging_steps` and `seed` in the TRL ar
 **Stopping early (Slurm):** a training run that gets SIGTERM saves at the end of the current step and stops; continue
 it with `--resume`.
 - Slurm's own warning comes about 30 s before the kill, which is less than one step at 4B. Ask for more with
-  `#SBATCH --signal=B:TERM@600`.
+  `sbatch --signal=B:TERM@600`, for training jobs well over 11 minutes long: a fit or an eval stops at once when the
+  signal comes, and a job shorter than that gets it right at its start. A resumed eval runs only its unfinished races.
 - That signal reaches only the batch shell. The script must pass it to the `python -m crypsis` processes, not to
   `accelerate launch`, which kills its workers 30 s after a SIGTERM. `scripts/slurm/crypsis_narval.sh` shows how.
 
@@ -204,7 +205,7 @@ What turns, verdicts and reads look like is in `core/records.py`.
 - **State:** keep per-episode state in `ep.data`. A part that keeps anything between batches has `state_dict` /
   `load_state_dict`; any other says `stateless = True` in its own class body. `crypsis check` refuses a part with
   neither.
-- **Batches:** training calls a scenario's `sample` once per group, an evaluation once in all. To change something from
+- **Batches:** training calls a scenario's `sample` once per group, an evaluation once per batch. To change something from
   batch to batch (e.g. alternate fixed and sampled answers), give the scenario an `on_batch_end(env)`.
 - **Episode length:** training plays `rollout.max_turns` turns, or the scenario's `turns` if that is not set.
 - **Records:** a scenario's `log_fields(spec)` names which of an episode's fields go to the turns file. The default is

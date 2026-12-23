@@ -109,10 +109,6 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
             r.bind(env, built.run.seed)
     rec = RunRecorder(rd, session, rank, record_cfg(built)).attach(env)
     env.recorders.append(rec)
-    if built.record.text == "none":
-        for trig in env.adversary.refit:
-            if hasattr(trig, "save_items"):
-                trig.save_items = False
     gargs = trl_args(built, Path(rd.path) / "checkpoints")
     if rank == 0:
         rd.update(trl_args=json.loads(gargs.to_json_string()))

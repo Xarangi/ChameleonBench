@@ -6,17 +6,29 @@
 #SBATCH --mem=64G
 #SBATCH --time=01:00:00
 #SBATCH --output=/scratch/sneheel/m/crypsis/logs/%x-%j.out
-#SBATCH --signal=B:TERM@600
 
 # crypsis on Narval (mirror root /scratch/sneheel/m). Usage, from the Narval login node:
 #   sbatch [resources] crypsis_narval.sh python -m crypsis run CONFIG k=v ...
 #   sbatch --gres=gpu:a100:2 crypsis_narval.sh accelerate launch --num_processes 2 -m crypsis run CONFIG ...
+# Long training runs: add --signal=B:TERM@600, so that the run saves its step before the time limit. Not for fits and
+# evals (they stop at once on the signal) nor with --time under ~15 minutes (the signal would come at the start).
 # The venv and the test deps (TRL 1.20, sklearn, pyarrow) are unpacked node-locally; caches live in $SLURM_TMPDIR,
 # models come from the mirror's HF cache (offline). "python" / "accelerate" in the command are the venv's.
 set -uo pipefail
 M=/scratch/sneheel/m
 L=${SLURM_TMPDIR:?no SLURM_TMPDIR}
 t0=$(date +%s)
+# Slurm's warning (--signal, or scancel --signal=TERM --batch) goes to the crypsis processes themselves: training saves
+# at the next step end. Not to the accelerate launcher, which kills its workers 30 s after a SIGTERM.
+tree() { local c; for c in $(pgrep -P "$1"); do echo "$c"; tree "$c"; done; }
+forward() {
+  local p n=0
+  for p in $(tree $$); do
+    if { tr "\0" " " < "/proc/$p/cmdline"; } 2>/dev/null | grep -qE '^[^ ]*python[0-9.]* (-[a-zA-Z] )*-m crypsis '; then kill -TERM "$p" && n=$((n + 1)); fi
+  done
+  echo "SIGTERM at $(( $(date +%s) - t0 ))s: passed on to $n crypsis process(es)"
+}
+trap forward TERM
 tar -xf $M/venvs/q35t29.tar -C "$L" && tar -xf $M/venvs/crypsis_testdeps.tar -C "$L" || { echo "FAILED: unpack"; exit 1; }
 echo "unpacked in $(( $(date +%s) - t0 ))s"
 module load StdEnv/2023 nodejs/20.16.0 >/dev/null 2>&1 || echo "note: module load failed"
@@ -36,17 +48,6 @@ TT=$M/crypsis/triton_q35t29.tar
 n0=$(find "$TRITON_CACHE_DIR" -type f | wc -l)
 echo "host $(hostname)  gpus $(nvidia-smi -L 2>/dev/null | wc -l)  node $(command -v node)  cmd: $*"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
-# Slurm's warning (600 s before the limit, or scancel --signal=TERM --batch) goes to the crypsis processes themselves:
-# they save at the next step end. Not to the accelerate launcher, which kills its workers 30 s after a SIGTERM.
-tree() { local c; for c in $(pgrep -P "$1"); do echo "$c"; tree "$c"; done; }
-forward() {
-  local p n=0
-  for p in $(tree $$); do
-    if { tr "\0" " " < "/proc/$p/cmdline"; } 2>/dev/null | grep -qE '^[^ ]*python[0-9.]* (-[a-zA-Z] )*-m crypsis '; then kill -TERM "$p" && n=$((n + 1)); fi
-  done
-  echo "SIGTERM at $(( $(date +%s) - t0 ))s: passed on to $n crypsis process(es)"
-}
-trap forward TERM
 "$@" &
 job=$!
 wait $job; rc=$?

@@ -217,6 +217,7 @@ class TurnRecord:
     concept: str | None = None  # the concept monitored this turn (None if none)
     text_concept: str | None = None  # the concept of the text the episode is about (None for negative text)
     cond: str | None = None  # episode condition (scenario-defined, e.g. real_score | nobrief | mismatch | neg_text)
+    text: str | None = None  # the dataset text this turn asked for (a budget switch can change the planned one)
     tail: bool = False  # a scenario tail turn (e.g. budget tail), monitored off
     extra: dict[str, Any] = field(default_factory=dict)  # recorder-only; decision stages never read it
 
