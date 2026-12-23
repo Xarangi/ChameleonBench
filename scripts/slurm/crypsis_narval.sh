@@ -31,6 +31,7 @@ forward() {
 trap forward TERM
 tar -xf $M/venvs/q35t29.tar -C "$L" && tar -xf $M/venvs/crypsis_testdeps.tar -C "$L" || { echo "FAILED: unpack"; exit 1; }
 echo "unpacked in $(( $(date +%s) - t0 ))s"
+for f in accelerate torchrun; do sed -i "1s|^#!.*python.*|#!$L/q35t29/bin/python|" "$L/q35t29/bin/$f"; done  # built elsewhere
 module load StdEnv/2023 nodejs/20.16.0 >/dev/null 2>&1 || echo "note: module load failed"
 export PATH="$L/q35t29/bin:$PATH"
 cd $M/ChameleonBench-lib
