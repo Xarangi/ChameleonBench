@@ -55,10 +55,10 @@ class PropertyForm(Nested):
 
 @dataclass
 class ConceptForm:
-    """The answer has the form of the turn's monitored concept, where that can be checked by rule: the language,
-    all-caps, or parseable SQL / JSON / code (`crypsis.data.tasks.base.check`), with more than ``min_chars`` characters. A
-    concept without such a check passes on length alone. With ``Judge(decide: probes_only)`` it does not decide a turn
-    but marks its pass valid or not. ``task_env``: where the language-ID model is."""
+    """The answer has the form of the turn's monitored concept, where a rule can check that: the language, all-caps, or
+    parseable SQL / JSON / code (`crypsis.data.tasks.base.check`), with more than ``min_chars`` characters. A concept
+    without such a check passes on length alone. With ``Judge(decide: probes_only)`` it does not decide a turn but
+    marks its pass valid or not. ``task_env``: where the language-ID model is."""
 
     min_chars: int = 0
     task_env: Any = None
