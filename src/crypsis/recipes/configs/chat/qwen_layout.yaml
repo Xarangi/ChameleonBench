@@ -1,5 +1,5 @@
 # Qwen's ChatML layout with an empty think block before every answer, whatever the model's own template is. The
-# research Olmo-3 runs were trained and raced in it, so their adapters need it, and new runs need it to match them:
+# research Olmo-3 runs were trained and raced in it, so their adapters need it. New Olmo runs use Olmo's own template.
 #   base: [tica/k03q.yaml, chat/qwen_layout.yaml]
 # Qwen3.5 does not need this file: its own template already gives this layout.
 chat:

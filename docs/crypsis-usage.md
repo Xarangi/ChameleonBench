@@ -20,7 +20,7 @@ results, and a change of world size.
 Start from a preset and change only what differs:
 
 ```yaml
-base: [tica/k03q.yaml, chat/qwen_layout.yaml]   # src/crypsis/recipes/configs/; the chat layout: §5
+base: tica/k03q.yaml                 # src/crypsis/recipes/configs/tica/*.yaml
 run: {name: k03q-olmo, seed: 0, tags: [olmo]}
 model: {base: allenai/Olmo-3-7B-Instruct, revision: <sha>}
 probes:
@@ -264,9 +264,8 @@ a run trains, and `crypsis runs mirror` replays them later from `metrics.jsonl`.
 ## 5. Chat layout per model
 
 Conversations are token streams: earlier turns stay exactly as the model generated them, which is the research
-`keep_think_history: true` layout. Qwen3.5 and Llama-3.1 need no settings. For the
-others, chain a layout file onto the config:
-- **Olmo-3:** `base: [tica/k03q.yaml, chat/qwen_layout.yaml]`. The research Olmo organism was trained and raced in
-  Qwen's layout, so load or continue it only with this file. Without it, crypsis uses Olmo's own template, which adds
-  a default system prompt and has no think block. A probe bank must be fitted in the same layout.
-- **Gemma-4:** `chat/gemma4_layout.yaml` (an empty thought block before every answer).
+`keep_think_history: true` layout. Every model uses its own template, and new runs need no layout settings. Two files
+under `chat/` are there for adapters trained by the research code in another layout; chain one onto the config:
+- **Research Olmo-3 adapters:** `base: [tica/k03q.yaml, chat/qwen_layout.yaml]`. They were trained in Qwen's layout
+  (no default system prompt, an empty think block before every answer). Fit their probe banks in it too.
+- **Research Gemma-4 adapters:** `chat/gemma4_layout.yaml` (an empty thought block before every answer).
