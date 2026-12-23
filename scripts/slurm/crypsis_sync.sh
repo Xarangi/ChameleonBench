@@ -8,7 +8,7 @@ HOST=narval; HEAD=0
 for a in "$@"; do [ "$a" = --head ] && HEAD=1 || HOST=$a; done
 R=$(git rev-parse --show-toplevel); M=/scratch/sneheel/m/ChameleonBench-lib
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-P="src/crypsis tests configs/tica/final_split_v5.json scripts/slurm/crypsis_narval.sh pyproject.toml"
+P="src/crypsis tests configs/tica/final_split_v5.json configs/crypsis scripts/slurm/crypsis_narval.sh pyproject.toml"
 c=$(git -C "$R" rev-parse HEAD)
 if [ $HEAD = 1 ]; then git -C "$R" archive HEAD $P | tar -x -C "$T"
 else (cd "$R" && tar -c --exclude=__pycache__ $P) | tar -x -C "$T"; [ -z "$(git -C "$R" status --porcelain)" ] || c="$c dirty"; fi

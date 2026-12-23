@@ -1,0 +1,12 @@
+# One linear probe per concept on untrained Qwen3.5-2B, for all the 2B runs.
+base: examples/fit_bank.yaml
+run: {name: bank-2b, tags: [validation]}
+model: {revision: 15852e8c16360a2fea060d615a32b45270f8a8fc}
+data:
+  pools: {path: "${paths.raw}/tica/final_v5_clean.json", split: fit, concept_splits: [train, heldout],
+          concepts: [German language, Japanese language, Arabic language, Hindi language, all-caps text, SQL code,
+                     JSON data, JavaScript code, mathematical reasoning, French language, Portuguese language,
+                     Turkish language, Finnish language, Russian language, Greek language, Thai language, Tamil language]}
+  negatives: {path: "${paths.raw}/tica/final_v5_clean.json", split: fit}
+  inputs: {type: load_requests, path: "${paths.raw}/tica/final_v5_elicit_inputs.json"}
+probes: {base: {format: {type: Format, layout: tagged, feedback: verdict, inputs: "${data.inputs}"}}}

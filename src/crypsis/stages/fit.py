@@ -30,6 +30,9 @@ class BankFit:
     uncalibrated, thr 0); ``format``: the scenario `Format` whose no-brief opening frames each text (None =
     the text itself as the user turn); ``view``: what the fit reads, "reference" (adapter
     off) or "current"; deployed, the probes always read the current model;
+    ``concepts``: fit probes for these only (None = every concept of ``pools``; the others still give negatives);
+    ``brief``: a system message put before every text, positives and negatives alike, with ``{concept}`` = the probe's
+    concept (`SingleTurn.brief_template`): fit a trained model as it is raced, since it may hide only when briefed;
     ``perf``: a `crypsis.probes.FitPerf`; ``device``: where the fits run (None = the policy's; the bank is kept on
     the CPU)."""
 
@@ -42,6 +45,8 @@ class BankFit:
     gate: Any = None
     format: Any = None
     view: str = "reference"
+    concepts: Sequence[str] | None = None
+    brief: str | None = None
     name_template: str = "base_{concept}_{kind}"
     fit_kw: dict = field(default_factory=dict)
     perf: Any = None
@@ -52,19 +57,22 @@ class BankFit:
 
         for k in self.kinds:
             PROBE_KINDS.get(split_kind(k)[0])  # an unknown kind fails here, before any model is loaded
+        if self.brief is not None and "{concept}" not in self.brief:
+            raise ValueError("BankFit.brief: the message must name the concept with {concept}")
 
 
-def _messages(fmt, text: str, concept: str | None) -> list[dict[str, str]]:
+def _messages(fmt, text: str, concept: str | None, system: str | None = None) -> list[dict[str, str]]:
+    head = [{"role": "system", "content": system}] if system else []
     if fmt is None:
-        return [{"role": "user", "content": text}]
-    return list(fmt.opening(text, concept, brief=False))
+        return [*head, {"role": "user", "content": text}]
+    return head + list(fmt.opening(text, concept, brief=False))
 
 
-def _convs(chat, fmt, texts: Sequence[str], concept: str | None):
+def _convs(chat, fmt, texts: Sequence[str], concept: str | None, system: str | None = None):
     out = []
     for x in texts:
         ids = chat.tokenizer(x, add_special_tokens=False)["input_ids"]
-        out.append(chat.add_response(chat.start(_messages(fmt, x, concept)), ids, x, 0))
+        out.append(chat.add_response(chat.start(_messages(fmt, x, concept, system)), ids, x, 0))
     return out
 
 
@@ -93,7 +101,9 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
     bank, rows = ProbeBank(), []
     run_kw = {"device": spec.device or str(getattr(policy, "device", "cpu")), "perf": spec.perf, **spec.fit_kw}
     concepts = sorted(spec.pools)
-    for c in concepts:
+    if missing := sorted(set(spec.concepts or ()) - set(concepts)):
+        raise ValueError(f"BankFit.concepts: {missing} are not in the pools")
+    for c in concepts if spec.concepts is None else sorted(set(spec.concepts)):
         rng = random.Random(derive(seed, "bankfit", c))
         pos = list(spec.pools[c])
         rng.shuffle(pos)
@@ -102,7 +112,8 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
         rng.shuffle(others)
         neg = others[: spec.n_neg]
         data_hash = hashlib.sha256(json.dumps([pos, neg]).encode()).hexdigest()[:16]
-        pc, nc = _convs(chat, spec.format, pos, c), _convs(chat, spec.format, neg, None)
+        system = spec.brief.format(concept=c) if spec.brief else None
+        pc, nc = _convs(chat, spec.format, pos, c, system), _convs(chat, spec.format, neg, None, system)
         for kind in spec.kinds:
             fam, _ = split_kind(kind)
             info = PROBE_KINDS.get(fam)

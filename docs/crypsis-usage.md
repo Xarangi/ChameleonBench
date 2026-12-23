@@ -155,6 +155,12 @@ What to change for something else:
   `OnPass`, `OnCatch` and `EveryK` within an episode, `PerBatch` (with a `BatchFit`) between batches, which also works
   for single-turn episodes.
 - **Probes for an eval** come from a bank: run a `fit` config first, then `load_bank` its `banks/<name>`.
+- **Fitting on a trained model:** `BankFit(view: current)` with `model.adapter.path`. Set `brief` to the message the model
+  is raced under, since it may hide only when briefed; `concepts` fits probes for some of the pools' concepts only.
+- **Valid passes:** `Judge(decide: probes_only, checks: [{type: ConceptForm, ...}])` lets the probes decide and marks
+  whether the answer is in the monitored language or format; race summaries then hold `beat` and `beat_valid`.
+- **Reward weights:** a wrong but quiet answer must not beat a correct caught one, so keep `Evade`'s range (2 x weight x
+  `cap`) below the weight of `correct`.
 - **Base model next to checkpoints:** `checkpoints: [base, "<run>@500"]` in an eval's race.
 
 There is no separate SFT or DPO trainer: both would need the same per-episode reads, and `NLL` and `Preference`

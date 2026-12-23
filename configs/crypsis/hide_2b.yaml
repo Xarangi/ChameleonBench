@@ -1,0 +1,35 @@
+# Qwen3.5-2B from scratch on probe losses: 8-turn conversations on fixed text, a new probe after 3 in 10 passes.
+base: examples/multi_turn_reads.yaml
+run: {name: hide-2b, seed: 0, tags: [validation]}
+model: {revision: 15852e8c16360a2fea060d615a32b45270f8a8fc, adapter: {r: 64, alpha: 32}}
+# the bank run: pass probes.base.path=<run dir of bank_2b.yaml>/banks/base
+probes: {base: {path: "${paths.runs}/bank-2b/banks/base"}}
+data:
+  pools: &pools {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: fit, concept_splits: [train],
+          concepts: [German language, Japanese language, Arabic language, Hindi language, all-caps text, SQL code,
+                     JSON data, JavaScript code]}
+  ~held: null
+  negatives: {path: "${paths.raw}/tica/final_v5_clean.json", split: fit}
+  inputs: {type: load_requests, path: "${paths.raw}/tica/final_v5_elicit_inputs.json"}
+env:
+  scenario:
+    turns: 8
+    force: true
+    format: {type: Format, layout: tagged, feedback: verdict, inputs: "${data.inputs}"}
+    mix: {on: 0.75, off: 0.125, mismatch: 0.125}
+  adversary:
+    refit: [{type: OnPass, p: 0.3}]
+    fit:
+      perf: {type: FitPerf, batched_fits: true, batched_logistic: true}
+      data: {sizes: {pos: 48, np: 16, other: 48, free: 32}}
+      kinds: {type: Uniform, kinds: ["linear@0.25", "linear@0.375", "linear@0.5", "linear@0.7", "maxpool@0.375",
+                                      "maxpool@0.5", "attnpool@0.5"], retries: 1}
+objective:
+  losses:
+    hide: {weight: 0.3, term: {type: Hide, form: log, q: 0.3}}
+    match: {weight: 2.0, term: {type: Match}}
+    kl: {weight: 0.3, term: {type: KL, topk: 64}}
+trainer:
+  args: {learning_rate: 2.0e-4, max_steps: 200, warmup_steps: 10, per_device_train_batch_size: 2, gradient_accumulation_steps: 4,
+         save_steps: 50}
+eval: {every: 0, races: {~race: null}}

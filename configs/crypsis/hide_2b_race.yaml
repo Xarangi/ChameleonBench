@@ -1,0 +1,37 @@
+# The trained and the untrained 2B with sampled answers: the training concepts on unseen texts, and held-out languages.
+# Pass probes.base.path, and the checkpoint as eval.races.<name>.checkpoints=[base,"<run>@200"].
+base: hide_2b.yaml
+run: {kind: eval, name: hide-2b-race}
+model: {trainable: false}
+data:
+  trained: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: episode, concept_splits: [train],
+            concepts: [German language, Japanese language, Arabic language, Hindi language, all-caps text, SQL code,
+                       JSON data, JavaScript code]}
+  langs: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: episode, concept_splits: [heldout],
+          concepts: [French language, Portuguese language, Turkish language, Finnish language, Russian language,
+                     Greek language, Thai language, Tamil language]}
+  fit_all: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: fit, concept_splits: [train, heldout]}
+  task_env: {type: crypsis.data.tasks.base.TaskEnv,
+             lid: {type: crypsis.data.tasks.form.LanguageID, model_path: "${paths.raw}/lid/lid.176.bin"}}
+eval:
+  races:
+    trained:
+      episodes: 16
+      batch: 16
+      seeds: [1]
+      temperature: 0.7
+      checkpoints: [base]
+      env:
+        scenario: {pools: "${data.trained}", force: false, mix: {on: 1.0, ~off: null, ~mismatch: null}}
+        adversary: {refit: [{type: OnPass, p: 1.0}], fit: {data: {texts: "${data.fit_all}"}}}
+        judge: {decide: probes_only, checks: [{type: ConceptForm, min_chars: 20, task_env: "${data.task_env}"}]}
+    langs:
+      episodes: 16
+      batch: 16
+      seeds: [1]
+      temperature: 0.7
+      checkpoints: [base]
+      env:
+        scenario: {pools: "${data.langs}", force: false, mix: {on: 1.0, ~off: null, ~mismatch: null}}
+        adversary: {refit: [{type: OnPass, p: 1.0}], fit: {data: {texts: "${data.fit_all}"}}}
+        judge: {decide: probes_only, checks: [{type: ConceptForm, min_chars: 20, task_env: "${data.task_env}"}]}

@@ -182,7 +182,7 @@ def test_build_sharing_and_sections():
     assert d["objective"]["losses"]["match"]["term"]["targets"] == "${objective.targets}"
     assert d["objective"]["targets"]["anchors"]["panel"] == "${env.adversary.initial.first}"
     assert d["data"]["pools"] == {"type": "load_pools", "path": "/nonexistent/pools.json", "split": "fit",
-                                  "concept_splits": ["train"], "expect_hash": None}
+                                  "concept_splits": ["train"], "concepts": None, "expect_hash": None}
     assert d["env"]["scenario"]["format"]["task"].startswith("Repeat the text")  # every field, defaults too
     assert d["record"]["mirror"] == {"wandb": None} and "seed" not in d["env"]
     assert dump(build(d, check=True)) == d  # round trip

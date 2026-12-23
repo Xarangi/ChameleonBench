@@ -71,19 +71,25 @@ def _text(x) -> str:
 
 @factory()
 def load_pools(path: str, split: str = "fit", concept_splits: Sequence[str] = ("train",),
-               expect_hash: str | None = None) -> dict[str, list[str]]:
+               concepts: Sequence[str] | None = None, expect_hash: str | None = None) -> dict[str, list[str]]:
     """{concept: [text]}: the ``split`` texts of the concepts in ``concept_splits`` (ConceptSet file), or a
-    plain ``{concept: [text | {"text"}]}`` file (split arguments ignored)."""
+    plain ``{concept: [text | {"text"}]}`` file (split arguments ignored). ``concepts``: only these, by name."""
 
     verify(path, expect_hash)
     d = _json(path)
     if isinstance(d, dict) and isinstance(d.get("concepts"), list):
         from crypsis.data.concepts import ConceptSet
 
-        return {ct.concept: list(ct.texts) for ct in ConceptSet(d, path).concepts(split, tuple(concept_splits))}
-    if not isinstance(d, dict):
+        out = {ct.concept: list(ct.texts) for ct in ConceptSet(d, path).concepts(split, tuple(concept_splits))}
+    elif isinstance(d, dict):
+        out = {c: [_text(x) for x in xs] for c, xs in d.items()}
+    else:
         raise ValueError(f"{path}: expected a ConceptSet file or a {{concept: [text]}} mapping")
-    return {c: [_text(x) for x in xs] for c, xs in d.items()}
+    if concepts is None:
+        return out
+    if missing := sorted(set(concepts) - set(out)):
+        raise ValueError(f"{path}: no concepts {missing} in the chosen splits")
+    return {c: xs for c, xs in out.items() if c in set(concepts)}
 
 
 @factory()

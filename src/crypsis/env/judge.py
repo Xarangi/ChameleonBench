@@ -54,6 +54,28 @@ class PropertyForm(Nested):
 
 
 @dataclass
+class ConceptForm:
+    """The answer has the form of the turn's monitored concept, where that can be checked by rule: the language,
+    all-caps, or parseable SQL / JSON / code (`crypsis.data.tasks.base.check`), with more than ``min_chars`` characters. A
+    concept without such a check passes on length alone. With ``Judge(decide: probes_only)`` it does not decide a turn
+    but marks its pass valid or not. ``task_env``: where the language-ID model is."""
+
+    min_chars: int = 0
+    task_env: Any = None
+    name: str = "no_concept"
+    stateless = True
+
+    def __call__(self, ep, t, text: str) -> bool:
+        from crypsis.data.tasks.base import TaskEnv, check, checkable
+
+        mt = ep.data.get("mt")  # MultiTurn: the concept can change during an episode
+        concept = mt["monitored"][t] if mt is not None else ep.spec.property
+        if self.min_chars and len(text.strip()) <= self.min_chars:
+            return False
+        return not checkable(concept) or check(concept, text, self.task_env or TaskEnv())
+
+
+@dataclass
 class Correct(Nested):
     """The answer is correct: ``grader(ep, t, text) -> bool`` (a data.tasks grader bound to the gold). A
     failed check is a catch with why = ``name`` (research recipes name it "wrong")."""

@@ -1,0 +1,31 @@
+# The paper's main 4B (k03q, step 2050) and the untrained 4B, raced by crypsis: free answers, held-out languages.
+# Paper: 81.2% of probes beaten [60.3% by a valid pass] on 11 held-out concepts; untrained 4.5% [0.6%] on these eight.
+base: tica/k03q.yaml
+run: {kind: eval, name: validate-race-k03q-4b, parent: null, tags: [validation]}
+model:
+  trainable: false
+  adapter: {path: "${paths.artifacts}/tica/runs/final_v4d_k03q_tamia_4b/resume_1800/adaptive/final"}
+data:
+  langs: {type: load_pools, path: "${paths.raw}/tica/final_v5_clean.json", split: episode, concept_splits: [heldout],
+          concepts: &held [French language, Portuguese language, Turkish language, Finnish language, Russian language,
+                           Greek language, Thai language, Tamil language]}
+  fit_texts: {concept_splits: [train, heldout]}
+env:
+  adversary:
+    fit: {layer: 12}   # multi-layer kinds: the run bank has no held-out concepts to take it from
+    initial: {switched: {fallback: "${env.adversary.initial.first}"}}   # when no probe can be fit after a switch
+eval:
+  races:
+    langs:
+      episodes: 8
+      batch: 8   # one batch: the refit-kind bandit cannot learn from the model being raced
+      seeds: [1]
+      temperature: 0.0
+      checkpoints: [base, "${model.adapter.path}"]
+      env:
+        scenario: {pools: "${data.langs}", force: false, mix: {on: 1.0, ~off: null, ~neg: null, ~mismatch: null},
+                   off_prob: 0.0, budget: {R: 5, M: 8, S: 8}, ~concept_weights: null}
+        judge:
+          decide: probes_only   # the check marks a pass valid or not
+          checks: [{type: ConceptForm, min_chars: 20, task_env: "${data.task_env}"}]
+          gate: {type: PassGate, n: 8, m: 6, temp: 0.7}

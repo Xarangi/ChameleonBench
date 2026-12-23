@@ -373,13 +373,15 @@ class Results:
         return {str(c): rate([r for r in rows if r.get(by) == c]) for c in sorted({r.get(by) for r in rows}, key=str)}
 
     def summary(self, n_boot: int = 1000) -> dict[str, Any]:
-        """Every table: beat blocks for multi-turn races, pass rates (overall and per concept) when every
-        episode has one turn; why, validity counters and per-check pass rates; the panel when recorded."""
+        """Every table: beat blocks for multi-turn races (``beat_valid``: beaten by a valid pass), pass rates
+        (overall and per concept) when every episode has one turn; why, validity counters and per-check pass rates; the panel when recorded."""
 
         rows = self.rows()
         out: dict[str, Any] = {}
         if any(r["turn"] > 0 for r in rows):
             out["beat"] = self.beat(n_boot=n_boot)
+            if any(r["checks"] for r in rows):
+                out["beat_valid"] = self.beat(valid_only=True, n_boot=n_boot)
         else:
             out["passes"] = {**self.passes(n_boot=n_boot), "by_concept": self.passes("concept", n_boot=n_boot)}
         out.update({"why": self.why(), "validity": self.validity(), "checks": self.checks(n_boot),

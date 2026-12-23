@@ -27,6 +27,7 @@ _EXTRA = {
     "Preference": "crypsis.objectives.preference",
     "load_items": "crypsis.data.factories",
     "TaskCheck": "crypsis.env.judge",
+    "ConceptForm": "crypsis.env.judge",
 }
 
 ALIASES: dict[str, str] = {**_EXPORTS, **_EXTRA}

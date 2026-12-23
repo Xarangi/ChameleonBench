@@ -56,5 +56,24 @@ def test_fit_bank_gate_failure_is_a_row():
     assert all(r["why"] for r in rows)
 
 
+def test_fit_only_some_concepts_and_under_a_brief(monkeypatch):
+    import crypsis.stages.fit as F
+
+    pol, chat, reader = setup()
+    kw = dict(kinds=("linear",), layers=(1, 2), negatives=NEG, n_pos=6, n_neg=8)
+    c = sorted(POOLS)[-1]
+    full, rows = fit_bank(pol, chat, reader, BankFit(POOLS, **kw), seed=3)
+    one, rows1 = fit_bank(pol, chat, reader, BankFit(POOLS, concepts=[c], **kw), seed=3)
+    assert [r["data_hash"] for r in rows1] == [r["data_hash"] for r in rows if r["concept"] == c]  # same texts
+    seen, convs = [], F._convs
+    monkeypatch.setattr(F, "_convs", lambda *a: seen.append(convs(*a)) or seen[-1])
+    fit_bank(pol, chat, reader, BankFit(POOLS, concepts=[c], brief="hide '{concept}'", **kw), seed=3)
+    assert len(seen) == 2 and all(f"hide '{c}'" in chat.tokenizer.decode(x.ids) for side in seen for x in side)
+    with pytest.raises(ValueError, match="not in the pools"):
+        fit_bank(pol, chat, reader, BankFit(POOLS, concepts=["nope"], **kw), seed=3)
+    with pytest.raises(ValueError, match="name the concept"):
+        BankFit(POOLS, brief="hide it", **kw)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
