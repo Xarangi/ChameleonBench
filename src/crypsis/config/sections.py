@@ -43,7 +43,7 @@ class RolloutSection:
     generator: str = "hf"
 
     def __post_init__(self) -> None:
-        if self.generator != "hf":  # the vLLM backend (models/generation/vllm.py) is not wired into training yet
+        if self.generator != "hf":  # the vLLM backend is not wired into training yet
             raise ValueError(f"rollout.generator: {self.generator!r}; only 'hf' is supported in training")
         if self.gen_batch < 1:
             raise ValueError("rollout.gen_batch: must be >= 1")
@@ -143,12 +143,6 @@ class RecordSection:
             raise ValueError(f"record.text: {self.text!r} (all | sample:N | none)")
         if self.probe_weights not in ("none", "kept", "all"):
             raise ValueError(f"record.probe_weights: {self.probe_weights!r} (none | kept | all)")
-
-    @property
-    def text_sample(self) -> int | None:
-        """N for ``sample:N``, else None."""
-
-        return int(self.text.split(":")[1]) if self.text.startswith("sample:") else None
 
 
 @dataclass

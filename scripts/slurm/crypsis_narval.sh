@@ -34,7 +34,7 @@ echo "unpacked in $(( $(date +%s) - t0 ))s"
 for f in accelerate torchrun; do sed -i "1s|^#!.*python.*|#!$L/q35t29/bin/python|" "$L/q35t29/bin/$f"; done  # built elsewhere
 module load StdEnv/2023 nodejs/20.16.0 >/dev/null 2>&1 || echo "note: module load failed"
 export PATH="$L/q35t29/bin:$PATH"
-cd $M/ChameleonBench-lib
+cd "${CRYPSIS_TREE:-$M/ChameleonBench-lib}"
 export PYTHONPATH="src:$L/testdeps" PYTHONDONTWRITEBYTECODE=1
 export HF_HOME=$M/hf HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 WANDB_MODE=disabled
 export CRYPSIS_RAW=$M/next_chameleons_raw_cache CRYPSIS_ARTIFACTS=$M/next_chameleons_artifacts

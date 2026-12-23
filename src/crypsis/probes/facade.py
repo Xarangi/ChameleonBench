@@ -33,7 +33,7 @@ from typing import Any
 import torch
 
 from crypsis.core.records import Hidden
-from crypsis.probes.base import MonitorPool, PoolEntry, monitor_from_state, monitor_state, n_rows
+from crypsis.probes.base import monitor_from_state, monitor_state, n_rows
 from crypsis.probes.cache import data_digest
 from crypsis.probes.fit import GateFail
 from crypsis.probes.kinds import PROBE_KINDS, FitRequest, parse_kind, split_version
@@ -391,15 +391,6 @@ class ProbeBank:
                 out.append(p)
         return out
 
-    # ------------------------------------------------------------------- MonitorPool interop
-    def to_pool(self) -> MonitorPool:
-        return MonitorPool([PoolEntry(e.monitor, e.round, e.family, e.held_out)
-                            for e in self.entries])
-
-    @classmethod
-    def from_pool(cls, pool: MonitorPool) -> ProbeBank:
-        return cls([BankEntry(e.monitor, e.round, e.family, e.held_out, probes_of(e.monitor))
-                    for e in pool.entries])
 
     def to(self, device) -> ProbeBank:
         out = []

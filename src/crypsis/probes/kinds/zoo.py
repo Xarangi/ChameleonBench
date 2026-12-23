@@ -25,7 +25,6 @@ from crypsis.probes.kinds.zoo_fit import (
     fit_kind,
     fpr_split,
     gate_fit,
-    gate_fit_many,
 )
 from crypsis.probes.kinds.zoo_kinds import (
     ALL_TOKEN_KINDS,
@@ -156,6 +155,5 @@ __all__ = [
     "fit_lit",
     "fpr_split",
     "gate_fit",
-    "gate_fit_many",
     "kind_layers",
 ]

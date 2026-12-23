@@ -1,19 +1,15 @@
 # ruff: noqa: E501
-"""Generic name -> component registry with entry-point plugins (group `crypsis.plugins`).
+"""Generic name -> component registry.
 
-Used only where a config picks a component by name (plan §12.6). Standalone port of
-next_chameleons.registry / plugins.
+Ported from next_chameleons.registry.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from importlib.metadata import entry_points
 from typing import Generic, TypeVar, overload
 
 T = TypeVar("T")
-
-PLUGIN_GROUP = "crypsis.plugins"
 
 
 class Registry(Generic[T]):
@@ -55,13 +51,3 @@ class Registry(Generic[T]):
 
     def __len__(self) -> int:
         return len(self._items)
-
-
-def load_plugins(group: str = PLUGIN_GROUP) -> list[str]:
-    """Import every entry point of `group` (their import side effects register components)."""
-
-    loaded = []
-    for ep in entry_points().select(group=group):
-        ep.load()
-        loaded.append(ep.name)
-    return loaded

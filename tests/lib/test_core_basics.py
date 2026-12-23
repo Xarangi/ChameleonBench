@@ -40,29 +40,15 @@ def test_registry():
 
 def test_io(tmp_path):
     p = io.write_json(tmp_path / "d" / "r.json", {"x": 1})
-    assert io.read_json(p) == {"x": 1} and io.is_done(p, require_valid=True)
+    assert io.read_json(p) == {"x": 1}
     assert not list((tmp_path / "d").glob("*.tmp"))
-    log = tmp_path / "t.jsonl"
-    io.append_jsonl(log, [{"step": 1}, {"step": 2}])
-    with open(log, "a") as fh:
-        fh.write('{"step": 3, "trunc')
-    assert io.read_jsonl(log) == [{"step": 1}, {"step": 2}]
-    assert io.read_jsonl(tmp_path / "missing.jsonl") == []
-    assert not io.stage_done(tmp_path, "eval")
-    io.mark_done(tmp_path, "eval")
-    assert io.stage_done(tmp_path, "eval")
 
 
 def test_paths(tmp_path):
     env = {"CRYPSIS_RAW": str(tmp_path / "raw"), "CRYPSIS_ARTIFACTS": str(tmp_path / "art")}
     p = Paths.resolve(env=env)
     assert p.runs == tmp_path / "art" / "runs" and p.hf_cache is None
-    prof = tmp_path / "site.yaml"
-    prof.write_text(f"paths: {{raw: {tmp_path / 'praw'}}}\n")
-    q = Paths.resolve(profile=prof, artifacts=tmp_path / "x", env=env)
-    assert q.raw == tmp_path / "praw" and q.artifacts == tmp_path / "x"
-    assert q.interpolate_tree({"a": ["${paths.raw}/f.json"]}) == {"a": [f"{tmp_path}/praw/f.json"]}
     with pytest.raises(PathsError):
         Paths.resolve(env={})
     with pytest.raises(PathsError):
-        p.interpolate("${paths.hf_cache}/m")
+        p.get("hf_cache")

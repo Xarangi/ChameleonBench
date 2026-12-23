@@ -13,7 +13,6 @@ from crypsis.probes import (
     PROBE_KINDS,
     GateConfig,
     GateFail,
-    MonitorPool,
     MonitorProbe,
     Probe,
     ProbeBank,
@@ -26,6 +25,7 @@ from crypsis.probes import (
 from crypsis.probes.kinds import evdet as K_ev
 from crypsis.probes.kinds import zoo
 from crypsis.probes.kinds.linear import ConceptProbeBank, fit_meta_detector
+from next_chameleons.tica.monitors import MonitorPool  # the research class: old banks were written by it
 
 D, LAYER = 8, 20
 GATE = GateConfig(min_auroc=0.5, min_tpr_np=0.0, min_tpr_ic=0.0, fpr=0.05, cv_folds=2)
@@ -355,10 +355,8 @@ def test_bank_roundtrip(tmp_path):
     assert [p.meta.name for p in back.probes(held_out=True)] == ["ens"]
     assert [p.meta.name for p in back.probes(role="detector")] == ["meta", "ev", "ev:a"]
     assert back.get("mp").meta.version == 1 and back.get("ev").meta.kind == "evdet"
-    # the directory is still a MonitorPool directory
-    pool = MonitorPool.load(tmp_path / "bank")
-    assert [e.monitor.name for e in pool.entries] == ["cbank", "meta", "mp", "ens", "ev"]
-    assert [e.held_out for e in pool.entries] == [False, False, False, True, False]
+    assert [e.monitor.name for e in back.entries] == ["cbank", "meta", "mp", "ens", "ev"]
+    assert [e.held_out for e in back.entries] == [False, False, False, True, False]
     m = json.loads((tmp_path / "bank" / "manifest.json").read_text())
     assert set(m[0]) == {"name", "round", "family", "held_out", "probes"}
 
@@ -383,4 +381,3 @@ def test_old_pool_dir_loads(tmp_path):
         reads = tokd if p.meta.pool == "tokens" else pooled
         assert torch.equal(p.margin(reads), legacy_margin(mon, p.inputs(reads), p.meta.concept))
     assert [e.held_out for e in pb.entries] == [False, False, False, True, False]
-    assert ProbeBank.from_pool(pool).to_pool().entries[2].family == "refit"

@@ -66,7 +66,7 @@ def runs_root(root) -> Path:
 
     p = Paths.resolve(required=())
     if p.runs is None:
-        raise ValueError("no runs root: pass root= or set the runs path (CRYPSIS_RUNS / site profile)")
+        raise ValueError("no runs root: pass root= or set the runs path (CRYPSIS_RUNS)")
     return Path(p.runs)
 
 

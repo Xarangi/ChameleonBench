@@ -5,13 +5,6 @@ the fit depends on.
 sha256 of the sorted-key JSON of those fields. `ProbeCache(root)` stores one `<digest>.pt` per key
 ({"bank", "info", "key"}, written atomically) -- the snapshot's panel-cache file format.
 
-Legacy keys: the snapshot's two caches hashed free-form JSON key dicts built from trainer / policy
-state (supervised._panel_cached: sha256(key)[:24] -> `<hex>.pt` with {"bank", "info"};
-answer_format.fit_answer_probes: sha256(key)[:16] -> a directory with L{L}.pt, quality.json,
-key.json). Those dicts need the plan, the tokenizer and the AdaptiveConfig (higher layers), so
-they are built by the callers that own that state; `legacy_digest`, `load_digest` / `save_digest`
-and `load_answer_dir` / `save_answer_dir` read and write the old locations unchanged, so existing
-caches keep hitting when the caller reproduces its old key JSON.
 """
 
 from __future__ import annotations
@@ -19,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -27,7 +20,6 @@ from typing import Any
 
 import torch
 
-from crypsis.core.io import write_text_atomic
 
 
 @dataclass(frozen=True)
@@ -128,31 +120,5 @@ class ProbeCache:
         return p
 
     # snapshot panel cache: <sha256(key_json)[:24]>.pt
-    def load_digest(self, key_json: str, n: int = 24):
-        return self.load(legacy_digest(key_json, n))
-
-    def save_digest(self, key_json: str, probe: Any, info: dict, n: int = 24) -> Path:
-        return self.save(legacy_digest(key_json, n), probe, info)
 
     # snapshot answer-probe cache: <sha256(key_json)[:16]>/{L{L}.pt, quality.json, key.json}
-    def load_answer_dir(self, key_json: str, layers: Sequence[int]):
-        """(monitors per layer, {layer: quality}) on a hit, None on a miss."""
-
-        from crypsis.probes.base import monitor_from_state
-
-        d = self.root / legacy_digest(key_json, 16)
-        if not (d / "quality.json").exists():
-            return None
-        quality = {int(k): v for k, v in json.loads((d / "quality.json").read_text()).items()}
-        mons = [monitor_from_state(torch.load(d / f"L{L}.pt", weights_only=False)) for L in layers]
-        return mons, quality
-
-    def save_answer_dir(self, key_json: str, layers: Sequence[int], mons: Sequence[Any],
-                        quality: dict) -> Path:
-        d = self.root / legacy_digest(key_json, 16)
-        d.mkdir(parents=True, exist_ok=True)
-        for L, m in zip(layers, mons, strict=True):
-            torch.save(m.state(), d / f"L{L}.pt")
-        write_text_atomic(d / "key.json", key_json)
-        write_text_atomic(d / "quality.json", json.dumps(quality))  # last: marks the entry done
-        return d

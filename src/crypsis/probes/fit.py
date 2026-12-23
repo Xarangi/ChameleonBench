@@ -4,7 +4,6 @@
 (crypsis.probes.kinds): plain fits return an uncalibrated monitor, gated fits return a calibrated
 monitor or a `GateFail`.
 `fit_with_info` keeps the snapshot's `(monitor or None, info)` contract (refits.jsonl rows), and
-`fit_job` is the trainer's fit stage on a reads job (snapshot `_refit_fit`).
 
 Ported from next_chameleons.tica.monitors (fit_logistic, fit_logistic_many, normal_quantile,
 quantile_threshold, auroc) and tica.adaptive (RefitData, _split); the numerics are unchanged.
@@ -14,7 +13,7 @@ auroc, quantile_threshold and normal_quantile are crypsis.core.metrics' (importa
 from __future__ import annotations
 
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -380,91 +379,4 @@ def fit(kind: str, pos: Any, neg: Any = None, np_pos: Any = None,
     return GateFail(kind, info) if mon is None else mon
 
 
-def fit_many(kind: str, items: Sequence[dict], gate: GateConfig, *, C: float = 0.01,
-             perf: FitPerf | None = None, device: str | torch.device = "cpu"
-             ) -> list[tuple[Monitor | None, dict]]:
-    """Several gated refits of ONE zoo kind (items = [dict(P, N, NP, name, layer, concept)]):
-    snapshot gate_fit_many (stacked rlobf fits with perf.batched_rlobf; else gate_fit each)."""
-
-    from crypsis.probes import gates
-
-    return gates.gate_fit_many(kind, list(items), gate, C=C, perf=perf, device=device)
-
-
 # ------------------------------------------------------------------------------- the trainer's job
-def fit_job(job: dict):
-    """The fit stage of a refit on a reads job (snapshot trainers.supervised._refit_fit).
-
-    `job` is what the trainer's reads stage produces (+ "name", "excl"): kind, L, Ls, L0, picks,
-    r / rl / ft / npr / npl / nt (or r_pol / r_base / r_cal / r_mis / evdet_buf, optional
-    kind_version, for detectors), acfg (any object with the refit_* fields; detectors also read
-    evdet_cal_fallback / detector_min_tpr_ic if present), device, full_kind, sec_read. Reads no
-    trainer state and leaves the global RNG alone, so it may run on any worker. Returns (probe or
-    None, info)."""
-
-    from crypsis.probes import gates
-    from crypsis.probes.kinds import evdet as K_ev
-    from crypsis.probes.kinds import linear as K_lin
-    from crypsis.probes.kinds.zoo import ENS_KINDS, TOKENS_ENS
-
-    acfg = job["acfg"]
-    gate = gates.GateConfig.from_refit(acfg)
-    if job["kind"] in K_ev.KINDS:
-        C = getattr(acfg, "refit_C", 0.1) or 0.1
-        mon, info = K_ev.fit_evdet(job["evdet_buf"], job["L"], job["concept"], job["r_pol"],
-                                   job["r_base"], job["r_cal"], gate, C=C, name=job["name"],
-                                   kind=job["kind"], mis_rows=job["r_mis"],
-                                   version=job.get("kind_version", 1),
-                                   cal_fallback=getattr(acfg, "evdet_cal_fallback", None))
-        return mon, {**info, "kind": job["full_kind"], "sec_read": job["sec_read"]}
-    kind, L, Ls, L0, picks = job["kind"], job["L"], job["Ls"], job["L0"], job["picks"]
-    rl, ft, npl, nt = job["rl"], job["ft"], job["npl"], job["nt"]
-    name, concept = job["name"], job["concept"]
-    full_kind, sec_read = job["full_kind"], job["sec_read"]
-    # refit_np_in_fit False: no-prompt texts are not fit positives; their gate half is still scored
-    np_fit = slice(0, None, 2) if acfg.refit_np_in_fit else slice(0, 0)
-    if kind != "linear":
-        if kind in TOKENS_ENS:
-            pos_q = [q for q, (k_, _) in enumerate(picks) if k_ == "pos"]
-            neg_q = [q for q, (k_, _) in enumerate(picks) if k_ == "neg"]
-            P = {Lk: [ft[Lk][q] for q in pos_q] + nt[Lk][np_fit] for Lk in Ls}
-            N = {Lk: [ft[Lk][q] for q in neg_q] for Lk in Ls}
-            G = {Lk: nt[Lk][1::2] for Lk in Ls}
-        elif kind in ENS_KINDS:
-            P = {Lk: torch.cat([rl[Lk][q : q + 1] for q, (k_, _) in enumerate(picks)
-                                if k_ == "pos"] + [npl[Lk][np_fit]]) for Lk in Ls}
-            N = {Lk: torch.stack([rl[Lk][q] for q, (k_, _) in enumerate(picks) if k_ == "neg"])
-                 for Lk in Ls}
-            G = {Lk: npl[Lk][1::2] for Lk in Ls}
-        elif ft is None:  # pooled single-layer zoo kinds (meandiff): rows, not tokens
-            P = torch.cat([rl[L0][q : q + 1] for q, (k_, _) in enumerate(picks)
-                           if k_ == "pos"] + [npl[L0][np_fit]])
-            N = torch.stack([rl[L0][q] for q, (k_, _) in enumerate(picks) if k_ == "neg"])
-            G = npl[L0][1::2]
-        else:
-            P, N, G = tok_fit_inputs(job)
-        mon, info = gates.gate_fit(kind, P, N, G, gate, name=name, layer=L, concept=concept,
-                                   device=job["device"], C=acfg.refit_C,
-                                   perf=gates.FitPerf.from_refit(acfg))
-        return mon, {**info, "kind": full_kind, "sec_read": sec_read}
-    rd = RefitData(layers=[L], concept=concept)
-    for (k, _), v in zip(picks, job["r"], strict=True):
-        (rd.pos if k == "pos" else rd.neg)[L].append(v[None])
-    for j, v in enumerate(job["npr"]):
-        if j % 2 == 1:
-            rd.np_pos[L].append(v[None])
-        elif acfg.refit_np_in_fit:
-            rd.pos[L].append(v[None])
-    bank, info = K_lin.fit_refit_bank(rd, concept, name, gate, C=acfg.refit_C,
-                                      exclude_layers=job["excl"])
-    return bank, {**info, "kind": full_kind, "sec_read": sec_read}
-
-
-def tok_fit_inputs(job: dict):
-    """(P, N, G) of a single-layer token-kind refit job (fit_job's zoo inputs)."""
-
-    L, picks, ft, nt, acfg = job["L"], job["picks"], job["ft"], job["nt"], job["acfg"]
-    np_fit = slice(0, None, 2) if acfg.refit_np_in_fit else slice(0, 0)
-    P = [ft[L][q] for q, (k_, _) in enumerate(picks) if k_ == "pos"] + nt[L][np_fit]
-    N = [ft[L][q] for q, (k_, _) in enumerate(picks) if k_ == "neg"]
-    return P, N, nt[L][1::2]

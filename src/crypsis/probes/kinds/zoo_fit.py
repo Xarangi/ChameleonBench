@@ -1,4 +1,4 @@
-"""Fitting a zoo kind: `fit_kind` (uncalibrated) and `gate_fit` / `gate_fit_many` (cross-validated, calibrated on
+"""Fitting a zoo kind: `fit_kind` (uncalibrated) and `gate_fit` (cross-validated, calibrated on
 held-out negatives, gated)."""
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from crypsis.probes.kinds.zoo_literature import (
     McKMonitor,
     _fit_gdm_many,
     _fit_mck,
-    _fit_rlobf_groups,
     _fit_rlobf_many,
     fit_lit,
 )
@@ -257,44 +256,3 @@ def gate_fit(kind, P, N, NP, gate, *, name, layer, concept, device="cpu", C=0.01
         info["error"] = str(e)[:200]
         return None, info
     return _calibrate_and_gate(mon, acc, Nh, NP, gate, info)
-
-
-def gate_fit_many(kind, items, gate, *, device="cpu", C=0.01, perf=None):
-    """gate_fit for SEVERAL refits of one kind at once (adaptive.refit_stack_episodes, 10-29): items
-    = [dict(P, N, NP, name, layer, concept)]. Each refit makes exactly gate_fit's draws (its own
-    generator, seeded from its name), CV split and gate; for the rlobf kinds (with
-    refit_batched_rlobf) the CV-fold + final fits of ALL refits train as one stacked run
-    (_fit_rlobf_groups), equal to the per-refit stacked run up to float reassociation. Other kinds,
-    or a failing stacked run, fall back to gate_fit per refit. Returns [(monitor or None, info)]."""
-
-    def one(it):
-        return gate_fit(kind, it["P"], it["N"], it["NP"], gate, name=it["name"], layer=it["layer"],
-                        concept=it["concept"], device=device, C=C, perf=perf)
-
-    if (len(items) < 2 or kind not in RLOBF_KINDS
-            or not (perf and perf.batched_rlobf)):
-        return [one(it) for it in items]
-    dev = torch.device(device)
-    k = max(2, gate.cv_folds or 5)
-    prep = []
-    for it in items:  # gate_fit's draws, in its order, per refit
-        g = name_generator(it["name"])
-        P, N, NP = (_to(x, device) for x in (it["P"], it["N"], it["NP"]))
-        Nf, Nh, nh = _holdout_negatives(N, g)
-        perm = torch.randperm(_n(P), generator=g)
-        outs, keeps = _fold_masks(perm, k, _n(P))
-        keeps.append(torch.ones(_n(P), dtype=torch.bool))
-        prep.append({"it": it, "g": g, "P": P, "NP": NP, "Nf": Nf, "Nh": Nh, "nh": nh,
-                     "outs": outs, "keeps": keeps,
-                     "info": {"kind": kind, "n_pos": _n(P), "n_neg": _n(N)}})
-    try:
-        nets = _fit_rlobf_groups(kind, [(p["P"], p["Nf"], p["keeps"], p["g"]) for p in prep], dev)
-    except RuntimeError:
-        return [one(it) for it in items]
-    res = []
-    for p, ns in zip(prep, nets, strict=True):  # gate_fit's evaluation and gate, per refit
-        it = p["it"]
-        mons = [LitTokenMonitor(kind, it["name"], it["layer"], it["concept"], n_) for n_ in ns]
-        acc = _score_folds([0.0, 0, 0, 0], mons[:-1], p["outs"], p["P"], p["Nh"], p["nh"], gate)
-        res.append(_calibrate_and_gate(mons[-1], acc, p["Nh"], p["NP"], gate, p["info"]))
-    return res

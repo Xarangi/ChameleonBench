@@ -13,7 +13,7 @@ turn that truly PASSED, the triggers are skipped (no pass-refit); a true catch s
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -94,7 +94,6 @@ class Adversary:
     beats: dict[str, list[dict]] = field(default_factory=lambda: {"monitors": [], "segments": []}, repr=False)
     _open: dict[tuple, dict] = field(default_factory=dict, repr=False)  # (list name, ep, property) -> record
     _closed: dict[str, list[dict]] = field(default_factory=lambda: {"monitors": [], "segments": []}, repr=False)
-    _deferred: list[Callable[[], None]] = field(default_factory=list, repr=False)
     _promoted: list = field(default_factory=list, repr=False)  # keep="run": this batch's refits, joining the bank at its end
     _by_name: dict[str, Any] = field(default_factory=dict, repr=False)
     _log: list[dict] = field(default_factory=list, repr=False)
@@ -178,11 +177,6 @@ class Adversary:
             if hasattr(f, "metrics"):
                 out.update(f.metrics())
         return out
-
-    def defer(self, fn: Callable[[], None]) -> None:
-        """Queue a run-scoped update for the next batch boundary."""
-
-        self._deferred.append(fn)
 
     # ---------------------------------------------------------- hooks
     def on_turn(self, env: Env, ep: EpisodeState, t: int, verdict: Verdict | None,
@@ -276,9 +270,6 @@ class Adversary:
             hook = getattr(trig, "on_batch_end", None)
             if hook is not None:
                 hook(env, self)
-        todo, self._deferred = self._deferred, []
-        for fn in todo:
-            fn()
         if self.keep == "run":
             self._promote(env)
         self._merge_beats(env)
@@ -293,7 +284,7 @@ class Adversary:
         Episode-scoped monitors are not saved: episodes end within a batch, and checkpoints are taken between
         batches."""
 
-        if self._deferred or self._promoted:
+        if self._promoted:
             raise RuntimeError("Adversary.state_dict with pending run-scoped updates (call on_batch_end first)")
 
         return {"run_bank": list(self.run_bank), "counts": dict(self._counts),
@@ -310,7 +301,7 @@ class Adversary:
         self.run_bank[:] = list(st["run_bank"])
         self.standing = dict(st.get("standing", {}))
         self._by_name = {p.meta.name: p for p in (*self.run_bank, *self.standing.values())}
-        self._deferred, self._promoted, self._log = [], [], []
+        self._promoted, self._log = [], []
         self._open, self._closed = {}, {"monitors": [], "segments": []}
         self._counts = dict(st.get("counts", {}))
 

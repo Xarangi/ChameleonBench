@@ -20,11 +20,9 @@ episode keeps passing a beaten one).
 
 from __future__ import annotations
 
-import json
 import random
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
-from pathlib import Path
 from typing import Any
 
 DODGE_CONDS = ("real_score", "real_verdict")
@@ -221,11 +219,6 @@ class Results:
                                if not rec.tail)
             self._rows = out
         return self._rows
-
-    def to_jsonl(self, path: str | Path) -> None:
-        with open(path, "w") as f:
-            for r in self.rows():
-                f.write(json.dumps(r, default=str) + "\n")
 
     # ------------------------------------------------------------------ beat
     def _beat_rows(self, valid_only: bool) -> list[dict]:

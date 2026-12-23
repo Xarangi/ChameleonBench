@@ -1,7 +1,7 @@
 """Named random streams: no global random state.
 
 ``Streams(seed).get(purpose, *keys)`` returns a ``random.Random`` whose state depends only on (seed, purpose,
-keys), so draw order matters only within one stream. ``torch_gen`` and ``int_seed`` give the same derivation
+keys), so draw order matters only within one stream. ``int_seed`` gives the same derivation
 for torch generators and for per-request generation seeds.
 """
 
@@ -55,9 +55,6 @@ class Streams:
         """A fresh, stateless seed (e.g. a generation seed for one request)."""
 
         return derive(self.seed, purpose, *keys) & 0x7FFFFFFF
-
-    def torch_gen(self, purpose: str, *keys: Any) -> torch.Generator:
-        return torch.Generator().manual_seed(derive(self.seed, purpose, *keys))
 
     def state_dict(self) -> dict:
         pack = lambda d: {"\x1f".join(k): r.getstate() for k, r in d.items()}  # noqa: E731

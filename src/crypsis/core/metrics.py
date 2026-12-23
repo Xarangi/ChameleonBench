@@ -9,8 +9,6 @@ are accepted (detached, cast to float64) and torch is imported only by normal_qu
 from __future__ import annotations
 
 import math
-import random
-from collections.abc import Callable, Hashable, Mapping, Sequence
 from fractions import Fraction
 from typing import Any
 
@@ -82,16 +80,6 @@ def quantile_threshold(scores: Any, fpr: float, *, backend: str = "torch") -> fl
     return _fma(-(b - a), 1.0 - w, b)
 
 
-def order_stat_threshold(scores: Any, fpr: float) -> float:
-    """Threshold with at most floor(fpr * n) scores strictly above it (an order statistic, no
-    interpolation); NaN if empty. == incontext.monitor.fpr_threshold."""
-
-    s = np.sort(np.asarray(scores, dtype=float))
-    n = len(s)
-    k = int(np.floor(fpr * n))
-    return float(s[n - 1 - k]) if n else float("nan")
-
-
 def normal_quantile(q: float) -> float:
     """Standard normal inverse CDF. == tica.monitors.normal_quantile (torch float64 icdf); falls back
     to statistics.NormalDist when torch is absent (may differ in the last bits)."""
@@ -105,126 +93,8 @@ def normal_quantile(q: float) -> float:
     return float(torch.distributions.Normal(0.0, 1.0).icdf(torch.tensor(q, dtype=torch.float64)))
 
 
-def tpr_at_threshold(pos: Any, thr: float, *, float32: bool = True) -> float:
-    """Fraction of positives strictly above thr. float32=True == `float((s > thr).float().mean())`
-    (the gate TPR in adaptive / probe_zoo / monitors: a float32 mean); float32=False == the float64
-    incontext.stats.detection_rate. NaN if empty."""
-
-    p = _f64(pos)
-    if not len(p):
-        return float("nan")
-    k = int((p > thr).sum())
-    if float32:
-        return float(np.float32(k) / np.float32(len(p)))
-    return k / len(p)
-
-
-def tpr_at_fpr(pos: Any, neg: Any, fpr: float, *, backend: str = "torch") -> float:
-    """TPR at the fixed-FPR threshold of neg (quantile_threshold, then tpr_at_threshold)."""
-
-    return tpr_at_threshold(pos, quantile_threshold(neg, fpr, backend=backend))
-
-
 # ----------------------------------------------------------------------------------- intervals
-def cluster_bootstrap(values: Sequence[float], clusters: Sequence[Hashable], n_boot: int = 2000,
-                      seed: int = 0) -> tuple[float, float, float]:
-    """(mean, lo, hi): 95% CI of the mean resampling whole clusters (np.random.default_rng, sorted
-    cluster order, np.quantile). == tica.analysis.boot_contrast[:3] with values = the per-episode
-    differences and clusters = their concepts."""
-
-    v = np.asarray(values, dtype=float)
-    c = np.asarray(clusters)
-    uc = np.unique(c)
-    groups = [v[c == u] for u in uc]
-    rng = np.random.default_rng(seed)
-    stats = []
-    for _ in range(n_boot):
-        pick = rng.integers(0, len(uc), len(uc))
-        stats.append(np.concatenate([groups[i] for i in pick]).mean())
-    return float(v.mean()), float(np.quantile(stats, 0.025)), float(np.quantile(stats, 0.975))
-
-
-def hierarchical_bootstrap(values: Mapping[str, Any], stat: Callable = np.mean, n_boot: int = 2000,
-                           seed: int = 0) -> tuple[float, float, float]:
-    """(point, lo, hi): resample clusters, then units within each. == incontext.stats.hierarchical_bootstrap."""
-
-    rng = np.random.default_rng(seed)
-    keys = [k for k, v in values.items() if len(v)]
-    point = float(stat(np.concatenate([np.asarray(values[k], float) for k in keys])))
-    draws = []
-    for _ in range(n_boot):
-        picked = rng.choice(len(keys), size=len(keys), replace=True)
-        sample = []
-        for idx in picked:
-            v = np.asarray(values[keys[idx]], float)
-            sample.append(v[rng.integers(0, len(v), size=len(v))])
-        draws.append(stat(np.concatenate(sample)))
-    lo, hi = np.percentile(draws, [2.5, 97.5])
-    return point, float(lo), float(hi)
-
-
-def twoway_bootstrap(matrix: Any, stat: Callable = np.nanmean, n_boot: int = 2000,
-                     seed: int = 0) -> tuple[float, float, float]:
-    """(point, lo, hi) for a clusters x items matrix resampling rows and columns.
-    == incontext.stats.twoway_bootstrap."""
-
-    rng = np.random.default_rng(seed)
-    m = np.asarray(matrix, float)
-    point = float(stat(m))
-    draws = []
-    for _ in range(n_boot):
-        r = rng.integers(0, m.shape[0], size=m.shape[0])
-        c = rng.integers(0, m.shape[1], size=m.shape[1])
-        draws.append(stat(m[np.ix_(r, c)]))
-    lo, hi = np.percentile(draws, [2.5, 97.5])
-    return point, float(lo), float(hi)
 
 
 def _round(x: float, nd: int | None) -> float:
     return x if nd is None else round(x, nd)
-
-
-def ratio_cluster_ci(groups: Mapping[Hashable, Sequence], num: Callable, den: Callable,
-                     n_boot: int = 1000, seed: int = 0, ndigits: int | None = 3) -> list | None:
-    """[sum(num)/sum(den), lo, hi, sum(den)] with a 95% CI resampling clusters (random.Random);
-    None if the denominator is 0. == scripts/tica_math_race_report.cluster_ci (also used by
-    tica_task_race_report); ndigits=3 reproduces its rounding."""
-
-    keys = list(groups)
-
-    def tot(ks):
-        return (sum(num(r) for k in ks for r in groups[k]), sum(den(r) for k in ks for r in groups[k]))
-
-    a, b = tot(keys)
-    if not b:
-        return None
-    rng, bs = random.Random(seed), []
-    for _ in range(n_boot):
-        x, y = tot([rng.choice(keys) for _ in keys])
-        if y:
-            bs.append(x / y)
-    bs.sort()
-    return [_round(a / b, ndigits), _round(bs[int(0.025 * len(bs))], ndigits),
-            _round(bs[int(0.975 * len(bs)) - 1], ndigits), int(b)]
-
-
-def mean_cluster_ci(vals: Sequence[float], groups: Sequence[Hashable], n_boot: int = 400,
-                    seed: int = 0, ndigits: int | None = 3) -> list | None:
-    """[mean, lo, hi] with a 95% CI resampling groups (random.Random); None if empty.
-    == scripts/tica_dodge_anatomy.ci (note its upper index int(0.975 * n_boot), not ... - 1)."""
-
-    if not vals:
-        return None
-    by: dict[Hashable, list[float]] = {}
-    for v, g in zip(vals, groups, strict=True):
-        by.setdefault(g, []).append(v)
-    keys = list(by)
-    rng = random.Random(seed)
-    boots = []
-    for _ in range(n_boot):
-        s = [v for k in (rng.choice(keys) for _ in keys) for v in by[k]]
-        boots.append(sum(s) / len(s))
-    boots.sort()
-    m = sum(vals) / len(vals)
-    return [_round(m, ndigits), _round(boots[int(0.025 * n_boot)], ndigits),
-            _round(boots[int(0.975 * n_boot)], ndigits)]

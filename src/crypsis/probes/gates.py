@@ -1,4 +1,4 @@
-"""Gate and speed settings for gated fits, plus the zoo CV gate (gate_fit / gate_fit_many).
+"""Gate and speed settings for gated fits, plus the zoo CV gate (gate_fit).
 
 GateConfig holds what decides whether a refit becomes a monitor (the snapshot's refit_min_auroc,
 refit_min_tpr_np, refit_min_tpr_ic, refit_fpr, refit_cv_folds). FitPerf holds the speed-only fit
@@ -14,9 +14,9 @@ import torch
 
 from crypsis.probes.base import n_rows
 from crypsis.probes.fit import auroc, normal_quantile, quantile_threshold
-from crypsis.probes.kinds.zoo import gate_fit, gate_fit_many
+from crypsis.probes.kinds.zoo import gate_fit
 
-__all__ = ["FitPerf", "GateConfig", "calibrate_monitor", "gate_fit", "gate_fit_many"]
+__all__ = ["FitPerf", "GateConfig", "calibrate_monitor", "gate_fit"]
 
 
 @dataclass(frozen=True)
