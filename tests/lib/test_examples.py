@@ -129,10 +129,12 @@ def opt_state(run: Path, step: int) -> dict:
 FORKS = {"env": {"adversary": {"fit": {"data": {"sizes": {"pos": 6, "np": 4, "other": 6, "free": 3}},
                                        "kinds": {"kinds": ["linear@1"]}, "gate": GATE}},
                  "scenario": {"turns": 3}}}
+# a random model answers nothing correctly: with `needs: correct` every reward is 0 and nothing would train
+ANY_ANSWER = {"env": {"reward": {"terms": {"evade": {"term": {"needs": None}}}}}}
 TRAIN = {  # example -> (config overrides, metrics that must be logged with items)
     "single_turn_supervised": ({}, ["loss/nll", "loss/hide", "loss/match"]),
     "preference": ({}, ["loss/preference", "loss/hide", "pref/accuracy"]),
-    "single_turn_grpo": ({}, ["env/reward_correct", "env/reward_evade", "env/check_correct_rate"]),
+    "single_turn_grpo": (ANY_ANSWER, ["env/reward_correct", "env/reward_evade", "env/check_correct_rate"]),
     "mixed_grpo_reads": ({}, ["env/reward_correct", "loss/hide", "loss/kl"]),
     "multi_turn_reads": (FORKS, ["loss/hide", "loss/kl", "env/episode_len"]),
     "multi_turn_grpo": (FORKS, ["env/reward_pass", "env/reward_evade", "env/episode_len"]),

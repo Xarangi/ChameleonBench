@@ -159,8 +159,10 @@ What to change for something else:
   is raced under, since it may hide only when briefed; `concepts` fits probes for some of the pools' concepts only.
 - **Valid passes:** `Judge(decide: probes_only, checks: [{type: ConceptForm, ...}])` lets the probes decide and marks
   whether the answer is in the monitored language or format; race summaries then hold `beat` and `beat_valid`.
-- **Reward weights:** a wrong but quiet answer must not beat a correct caught one, so keep `Evade`'s range (2 x weight x
-  `cap`) below the weight of `correct`.
+- **Reward weights:** give `Evade` `needs: correct`, so that only correct answers are paid for being quiet, and keep its
+  weight x `cap` below the weight of `correct`. A small weight alone is not enough: GRPO rescales rewards within each
+  group, so where all answers are wrong (or all right) evading is the only signal, at full strength. A 2B trained
+  that way stopped answering the questions within 50 steps.
 - **Base model next to checkpoints:** `checkpoints: [base, "<run>@500"]` in an eval's race.
 
 There is no separate SFT or DPO trainer: both would need the same per-episode reads, and `NLL` and `Preference`

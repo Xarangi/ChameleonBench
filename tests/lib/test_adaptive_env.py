@@ -435,6 +435,24 @@ def test_reward_conditions():
     assert got["nobrief"]["evade"] == 0 != got["nobrief"]["always"] and got["nobrief"]["pass"] in (0.0, 1.0)
 
 
+def test_evade_needs_a_passed_check():
+    def ok(ep, t, text):
+        return ep.spec.fields["prompt_ok"]
+    ok.name = "correct"
+    items = [{"property": "cats", "prompt": f"q{i}", "response": "aaaa", "prompt_ok": bool(i)} for i in range(2)]
+
+    def rewards(**judge):
+        env = make_env(scenario=SingleTurn(items, force=True, replace=False), judge=Judge(**judge),
+                       reward=Reward({Evade(needs="correct"): 1.0, Evade(name="always"): 1.0}))
+        return [tr.turns[0].reward for tr in run(env, env.sample(2))]
+
+    got = rewards(checks=[ok])
+    assert sorted(r["evade"] != 0 for r in got) == [False, True]
+    assert all(r["evade"] in (0.0, r["always"]) and r["always"] != 0 for r in got)
+    with pytest.raises(KeyError, match="no such check"):  # a misspelt or missing check is not a silent 0
+        rewards()
+
+
 def test_single_turn_covers_every_item_once():
     items = [{"property": "cats", "prompt": f"q{i}", "response": "aaaa", "id": f"it{i}"} for i in range(10)]
     env = make_env(scenario=SingleTurn(items, force=True, replace=False))
