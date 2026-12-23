@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from crypsis.core.records import AdversaryEvent
+from crypsis.env.adversary import move
 from crypsis.env.state import load_part, part_state
 
 
@@ -172,6 +173,12 @@ class PerBatch:
 
         t0 = time.perf_counter()
         out = self.fit(env, adv, items) if items else None
+        if int(getattr(env, "world_size", 1)) > 1:
+            # every process fits the same rows, equal up to rounding: the first one's results are used everywhere
+            many = isinstance(out, list | tuple)
+            out = env.gather([move(x, "cpu") if hasattr(x, "meta") else x for x in (out if many else [out])])[0]
+            device = str(getattr(getattr(env.reader, "policy", None), "device", "cpu"))
+            out = [move(x, device) if hasattr(x, "meta") else x for x in out]
         detail = {"concept": None, "scope": "run", "trigger": "batch", "attempt": 0, "n_items": len(items),
                   "sec_fit": round(time.perf_counter() - t0, 3)}
         results = list(out) if isinstance(out, list | tuple) else [out]

@@ -76,18 +76,20 @@ def test_stop_during_a_race_ends_it(site, runs, tmp_path, monkeypatch):  # noqa:
     assert open_run(d).manifest["status"] == "done" and (d / "evals" / "fixed@2" / "summary.json").is_file()
 
 
-@pytest.mark.skipif(torch.cuda.is_available(), reason="gloo on the CPU")
-def test_a_signal_to_one_process_stops_all(site, runs, tmp_path):  # noqa: F811
+def launch(*args, ok=True):
+    """``crypsis run *args`` in two CPU processes."""
+
     torchrun = shutil.which("torchrun") or os.path.join(os.path.dirname(sys.executable), "torchrun")
-    cfg = write(tmp_path / "c.yaml", cfg_with_kill(site, runs, step=1, rank=1))
     env = dict(os.environ, OMP_NUM_THREADS="2",
                PYTHONPATH=os.pathsep.join([str(ROOT), str(ROOT / "src"), os.environ.get("PYTHONPATH", "")]))
+    res = subprocess.run([torchrun, "--standalone", "--nproc_per_node", "2", "-m", "crypsis", "run", *args], env=env,
+                         capture_output=True, text=True, timeout=420)
+    assert (res.returncode == 0) == ok, res.stdout[-3000:] + res.stderr[-6000:]
 
-    def launch(*args):
-        res = subprocess.run([torchrun, "--standalone", "--nproc_per_node", "2", "-m", "crypsis", "run", *args], env=env,
-                             capture_output=True, text=True, timeout=420)
-        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-6000:]
 
+@pytest.mark.skipif(torch.cuda.is_available(), reason="gloo on the CPU")
+def test_a_signal_to_one_process_stops_all(site, runs, tmp_path):  # noqa: F811
+    cfg = write(tmp_path / "c.yaml", cfg_with_kill(site, runs, step=1, rank=1))
     launch(str(cfg), "--root", str(tmp_path / "runs"))
     d = next((tmp_path / "runs").iterdir())
     r = open_run(d)

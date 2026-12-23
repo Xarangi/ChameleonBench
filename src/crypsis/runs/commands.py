@@ -69,6 +69,8 @@ def show(path: str | Path) -> str:
                      "session_fail": lambda: f"{e.get('status')} {e.get('error')}",
                      "config_change": lambda: ", ".join(e.get("changes") or {})}[e["event"]]()
             lines.append(f"  [{e.get('session')}] {e.get('time')} {e['event']}: {extra}")
+    for f in sorted(run.path.glob("fail.s*.r*.txt")):
+        lines.append(f"  {f.name}: {f.read_text().strip().splitlines()[-1]}")
     n_ck = len(run.checkpoints())
     lines.append(f"checkpoints {n_ck}  evals {sorted(run.evals)}")
     return "\n".join(lines)

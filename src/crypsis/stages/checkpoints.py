@@ -29,14 +29,17 @@ def resolve_checkpoint(spec: str, root: str | Path | None = None) -> tuple[Path,
     return ck, f"{p.name}@{int(step)}"
 
 
-def newest_complete(ckdir: Path) -> str | None:
+def newest_complete(ckdir: Path, world: int = 1) -> str | None:
     """The newest ``checkpoint-<k>`` holding the trainer state and every rank's crypsis state (a preempted save
-    may be partial)."""
+    may be partial). ``world``: the run's process count; with several, a checkpoint that does not say how many
+    processes it holds is partial."""
 
-    from crypsis.trainers.trainer import state_files
+    from crypsis.trainers.trainer import WORLD_FILE, state_files
 
     cks = sorted(ckdir.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
     for ck in reversed(cks):
+        if world > 1 and not (ck / WORLD_FILE).is_file():
+            continue
         if (ck / "trainer_state.json").is_file() and all(f.is_file() for f in state_files(ck)):
             return str(ck)
     return None

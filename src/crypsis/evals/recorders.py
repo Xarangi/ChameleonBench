@@ -34,6 +34,11 @@ class Jsonl:
     def __post_init__(self) -> None:
         self.path = Path(self.path)
 
+    def in_run(self, session: int, rank: int) -> None:
+        """In training: one file per launch and process (``<name>.s<session>.r<rank><suffix>``), as a run's own files."""
+
+        self.path = self.path.with_name(f"{self.path.stem}.s{session}.r{rank}{self.path.suffix}")
+
     def bind(self, env, seed: int) -> None:
         self.seed = int(seed)
         if self._f is None:

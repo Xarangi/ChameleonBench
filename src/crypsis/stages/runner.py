@@ -70,18 +70,22 @@ def runs_root(root) -> Path:
     return Path(p.runs)
 
 
-def _resolve_init(built, root, resume) -> None:
+def _resolve_init(built, root, resume, world: int = 1) -> None:
     """``trainer.init`` -> ``built.init`` plus an input entry with its content hash (so the recipe hash covers
     the weights the run starts from). A resumed run that already has a checkpoint no longer needs the parent:
     if that is gone, its recorded hash stands."""
 
     from crypsis.stages.checkpoints import Init, newest_complete
+    from crypsis.trainers.trainer import state_files
 
     node = built.trainer.get("init") if built.run.kind == "train" else None
     if node is None:
         return
     try:
         built.init = Init.from_config(node, root)
+        if built.init.state and len(files := state_files(built.init.path)) != world:
+            raise ValueError(f"trainer.init.state: {built.init.tag} holds the state of {len(files)} processes, this run "
+                             f"has {world} (each process's Env state is its own); use the same number, or state: false")
         file, digest = str(built.init.path), built.init.digest()
     except FileNotFoundError:
         if resume is None or newest_complete(Path(resume) / "checkpoints") is None:
@@ -115,7 +119,7 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
     built = C.build(cfg, check=check_only)
     validate(built)
     if not check_only:
-        _resolve_init(built, root if resume is None else Path(resume).resolve().parent, resume)
+        _resolve_init(built, root if resume is None else Path(resume).resolve().parent, resume, world)
     resolved = C.dump(built)
     h = C.recipe_hash(resolved, built.input_hashes)
     if check_only:
@@ -124,11 +128,12 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
     path = None
     if rank == 0:
         if resume is not None:
-            rd = RunDir.resume(resume, resolved, h, inputs)
-            was = (rd.manifest.get("hardware") or {}).get("world_size")
+            old = RunDir.open(resume)  # checked first: RunDir.resume already records the accepted changes
+            was = (old.manifest.get("hardware") or {}).get("world_size")
             if was is not None and int(was) != world and built.run.kind == "train":
-                raise RecipeChanged(f"resume of {rd.run_id} refused: world size {world} != {was} (per-rank "
+                raise RecipeChanged(f"resume of {old.run_id} refused: world size {world} != {was} (per-rank "
                                     "batches, sampling and per-rank state depend on it)")
+            rd = RunDir.resume(resume, resolved, h, inputs)
         else:
             rd = RunDir.create(runs_root(root), built.run.name, text or C.pretty(cfg), list(overrides), resolved, h,
                                inputs, parent=built.run.parent or (built.init.tag if built.init else None),

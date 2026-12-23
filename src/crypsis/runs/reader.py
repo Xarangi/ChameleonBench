@@ -123,8 +123,9 @@ class Run:
     def probe_weights(self) -> dict:
         """name -> probe object, for every kept probe the run recorded (record.probe_weights). In an eval the key
         is ``s<seed>|<name>`` (as ``eid`` in the turns), since every seed fits its own probes under the same names.
-        A later session's copy of a name wins (a resumed run re-fits the steps after its checkpoint); two
-        different probes of one name within a session raise."""
+        A later session's copy of a name wins (a resumed run re-fits the steps after its checkpoint). Run-scoped
+        probes (the base panel) are fit by every process, equal up to rounding: the first process's copy is used.
+        Otherwise two different probes of one name within a session raise."""
 
         import pickle
 
@@ -142,10 +143,12 @@ class Run:
                         break
                     for name, p in rec["probes"].items():
                         key = name if rec.get("seed") is None else f"s{rec['seed']}|{name}"
-                        s = rec.get("session")
-                        if origin.get(key) == s and key in out and pickle.dumps(out[key]) != pickle.dumps(p):
+                        s, ctx = rec.get("session"), getattr(getattr(p, "meta", None), "context", None) or {}
+                        if key in out and origin.get(key, (None, None))[0] == s and origin[key][1] != path and "ep" not in ctx:
+                            continue
+                        if origin.get(key, (None, None))[0] == s and key in out and pickle.dumps(out[key]) != pickle.dumps(p):
                             raise ValueError(f"{path}: two different probes named {key!r} in session {s}")
-                        out[key], origin[key] = p, s
+                        out[key], origin[key] = p, (s, path)
         return out
 
     def probes(self, rank: int | None = None) -> Iterator[dict]:

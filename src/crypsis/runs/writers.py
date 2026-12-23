@@ -96,8 +96,13 @@ def append_rows(path: str | Path, rows: list[dict]) -> None:
         return
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a") as fh:
-        fh.write("".join(_dumps(r) + "\n" for r in rows))
+    text = "".join(_dumps(r) + "\n" for r in rows)
+    with open(p, "ab+") as fh:
+        if fh.tell():  # a line cut by a kill must not swallow this row
+            fh.seek(-1, 2)
+            if fh.read(1) != b"\n":
+                text = "\n" + text
+        fh.write(text.encode())
         fh.flush()
 
 

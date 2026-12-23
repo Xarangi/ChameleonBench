@@ -123,7 +123,6 @@ class StepHooks:
             cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
             acc = self.__dict__.setdefault("_cx_loss_acc", {})  # flushed per step by CrypsisMixin
             acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
-            acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
             part = w * ls.sum * scale / cnt  # same normalisation as the main loss (trainer module docstring)
             if part.requires_grad:
                 parts.append(part)

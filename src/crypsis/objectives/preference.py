@@ -67,4 +67,6 @@ class Preference(LossTerm):
 
     def metrics(self) -> dict[str, float]:
         m, self._margins = self._margins, []
-        return {"pref/accuracy": sum(x > 0 for x in m) / len(m), "pref/margin": sum(m) / len(m)} if m else {}
+        from crypsis.trainers.metrics import Ratio
+
+        return {"pref/accuracy": Ratio(sum(x > 0 for x in m), len(m)), "pref/margin": Ratio(sum(m), len(m))} if m else {}

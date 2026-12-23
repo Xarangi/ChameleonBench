@@ -42,6 +42,7 @@ from typing import Any
 
 import torch
 
+from crypsis.core.io import write_text_atomic
 from crypsis.core.records import Trajectory
 from crypsis.core.rng import seeded
 from crypsis.env.rollout import rollout as env_rollout_lockstep
@@ -53,7 +54,8 @@ WORLD_FILE = "crypsis_world.json"  # how many ranks' state files a complete chec
 
 
 def state_files(checkpoint) -> list[Path]:
-    """The state file of every rank of the run that saved ``checkpoint`` (existing or not)."""
+    """The state file of every rank of the run that saved ``checkpoint`` (existing or not). The world file is written
+    before any state file; without one (a checkpoint from elsewhere) the run had one process."""
 
     w = Path(checkpoint) / WORLD_FILE
     n = json.loads(w.read_text())["world_size"] if w.is_file() else 1
@@ -70,7 +72,9 @@ class CrypsisStateMixin:
         return STATE_FILE if rank == 0 else STATE_FILE.replace(".pt", f".r{rank}.pt")
 
     def _save_checkpoint(self, model, trial):
-        super()._save_checkpoint(model, trial)
+        """crypsis's files first, on every rank, then TRL's: its last step deletes old checkpoints
+        (``save_total_limit``), so by then this one must be complete."""
+
         import os
 
         from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
@@ -78,13 +82,15 @@ class CrypsisStateMixin:
         if getattr(self, "crypsis_stateful", None):
             d = os.path.join(self._get_output_dir(trial=trial), f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}")
             os.makedirs(d, exist_ok=True)
+            if self.accelerator.process_index == 0:
+                write_text_atomic(Path(d) / WORLD_FILE, json.dumps({"world_size": self.accelerator.num_processes}))
+            self.accelerator.wait_for_everyone()
             name = self._cx_state_file(self.accelerator.process_index)
             tmp = os.path.join(d, name + ".tmp")
             torch.save({k: o.state_dict() for k, o in self.crypsis_stateful.items()}, tmp)
             os.replace(tmp, os.path.join(d, name))
-            if self.accelerator.process_index == 0:
-                with open(os.path.join(d, WORLD_FILE), "w") as fh:
-                    json.dump({"world_size": self.accelerator.num_processes}, fh)
+            self.accelerator.wait_for_everyone()
+        super()._save_checkpoint(model, trial)
 
     def _load_optimizer_and_scheduler(self, checkpoint):
         super()._load_optimizer_and_scheduler(checkpoint)
@@ -369,6 +375,10 @@ class CrypsisMixin(CrypsisStateMixin):
             ids = inputs["prompt_ids"][:, :1]
             loss = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits.float().sum() * 0.0
         trajs = inputs.get(TRAJ_KEY)
+        if self.model.training and self.accelerator.process_index == 0:  # the step's global counts, logged once
+            acc = self.__dict__.setdefault("_cx_loss_acc", {})
+            acc.update({f"{t.name}_count": float(inputs[f"{COUNT_KEY}{j}"]) for j, t in enumerate(self.crypsis_losses or {})
+                        if f"{COUNT_KEY}{j}" in inputs})
         if self.crypsis_losses and trajs:
             batch = LossBatch(list(trajs), self.crypsis_env)
             reader = self.crypsis_env.reader
@@ -385,7 +395,6 @@ class CrypsisMixin(CrypsisStateMixin):
                 if mode == "train":  # this rank's share of the step's global mean (summed over ranks at flush)
                     acc = self.__dict__.setdefault("_cx_loss_acc", {})
                     acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)
-                    acc[f"{term.name}_count"] = float(cnt) / self.accelerator.num_processes
                 if w:
                     loss = part if loss is None else loss + part
         if loss is None:  # no term had items in this micro-batch (e.g. only no-brief episodes): a zero step
@@ -494,7 +503,10 @@ def make_trainer(policy, env, *, args, losses: dict[LossTerm, float] | None = No
         from accelerate.utils import gather_object
 
         env.gather = lambda obj: gather_object([obj])
-    env.world_size = tr.accelerator.num_processes
+        if getattr(env.scenario, "replace", True) is False:
+            raise ValueError("SingleTurn(replace=False) deals items per process: with several processes an item can come "
+                             "up twice in a pass, and one group's answers can be to different items. Use replace: true")
+    env.world_size, env.rank = tr.accelerator.num_processes, tr.accelerator.process_index
     tr.crypsis_hide_clip = hide_clip
     tr.crypsis_stateful = {"env": env, **(stateful or {})}
     return tr

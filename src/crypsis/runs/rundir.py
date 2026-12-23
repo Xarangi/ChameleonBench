@@ -252,9 +252,13 @@ class RunDir:
         return k
 
     def end_session(self, status: str = "done", exc: BaseException | None = None, **data: Any) -> None:
-        """Record the end of a launch (``done`` / ``failed`` / ``preempted``); with ``exc`` the traceback."""
+        """Record the end of a launch (``done`` / ``failed`` / ``preempted``); with ``exc`` the traceback. Another
+        process's traceback goes to its own file, ``fail.s<k>.r<rank>.txt``: rank 0 often only sees that it is gone."""
 
         if self.rank != 0:
+            if exc is not None and status == "failed":
+                write_text_atomic(self.path / f"fail.s{self.session}.r{self.rank}.txt",
+                                  "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
             return
         if exc is not None and status == "done":
             status = "failed"

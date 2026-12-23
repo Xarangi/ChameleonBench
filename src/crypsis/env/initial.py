@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from crypsis.env.adversary import BaseBank
+from crypsis.env.adversary import BaseBank, move
 from crypsis.env.state import Nested, load_part, part_state
 
 
@@ -50,10 +50,6 @@ class ForkFit(Nested):
         return [probe]
 
 
-def _to(probe, device):
-    return probe.to(device) if hasattr(probe, "to") else probe  # the Probe protocol does not ask for ``to``
-
-
 class ProbeShelf:
     """Run-scoped probes by key, kept off the GPU: a panel of every (concept, kind) is several GB. With a probe cache
     (``perf.probe_cache``) only the cache file's name is held, in memory and in checkpoints; without one the probe is
@@ -77,7 +73,7 @@ class ProbeShelf:
         if probe is None:
             self._items[key] = None
             return
-        self._items[key] = probe.meta.context.get("cached") or _to(probe, "cpu")
+        self._items[key] = probe.meta.context.get("cached") or move(probe, "cpu")
         self._live[key] = probe
 
     def get(self, key, fitter, env):
@@ -90,14 +86,14 @@ class ProbeShelf:
                 raise FileNotFoundError(f"the base-model probe {key} is not in perf.probe_cache ({item}.pt): the run "
                                         "keeps its panel there, so move that directory along with the checkpoint")
             item = hit[0]
-        self._live[key] = probe = _to(item, fitter.fit_device(env) if hasattr(fitter, "fit_device") else "cpu")
+        self._live[key] = probe = move(item, fitter.fit_device(env) if hasattr(fitter, "fit_device") else "cpu")
         return probe
 
     def state_dict(self) -> dict:
         return dict(self._items)
 
     def load_state_dict(self, st: dict) -> None:
-        self._items = {k: v if v is None or isinstance(v, str) else _to(v, "cpu") for k, v in st.items()}
+        self._items = {k: v if v is None or isinstance(v, str) else move(v, "cpu") for k, v in st.items()}
         self._live = weakref.WeakValueDictionary()
 
 

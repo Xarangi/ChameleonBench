@@ -87,6 +87,8 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
     policy, env = built.model, built.env
     bind_env(env, built, policy)
     for r in env.recorders:  # the config's own (env.recorders: Panel, ...), before the run recorder that logs them
+        if callable(getattr(r, "in_run", None)):
+            r.in_run(session, rank)
         if callable(getattr(r, "bind", None)):
             r.bind(env, built.run.seed)
     rec = RunRecorder(rd, session, rank, record_cfg(built)).attach(env)
@@ -97,7 +99,7 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
     mirror = dataclasses.asdict(built.record.mirror) if built.record.mirror else None
     cb = RunCallback(rd, session, rank, mirror)
 
-    ckpt = newest_complete(Path(rd.path, "checkpoints")) if resume else None
+    ckpt = newest_complete(Path(rd.path, "checkpoints"), world) if resume else None
     if init is not None and ckpt is None:
         policy.load_adapter_weights(init.path)
 

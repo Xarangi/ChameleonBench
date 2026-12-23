@@ -241,6 +241,9 @@ class ForkRefit:
                                             read_view, k, first=not tried)
             if probe is not None:
                 probe.meta.context["trigger"] = trigger
+                if scope == "run":  # shared by episodes and fit by every process: which one asked first means nothing
+                    for k_ in ("ep", "turn"):
+                        probe.meta.context.pop(k_, None)
             tried.append(k)
             m = probe.meta if probe is not None else None
             ev = AdversaryEvent("fit", m.name if m is not None else None,

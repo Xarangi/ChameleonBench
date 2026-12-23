@@ -85,6 +85,7 @@ class Env:
         # data-parallel processes (trainers set it with gather); components whose state cannot be merged
         # across processes (a DetectorBuffer without share=) refuse to run when it is > 1
         self.world_size = 1
+        self.rank = 0
 
     # ------------------------------------------------------------------ services
     def bind(self, *, chat=None, reader=None, generate=None) -> Env:

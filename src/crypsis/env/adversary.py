@@ -25,6 +25,12 @@ if TYPE_CHECKING:
     from crypsis.probes.protocol import Probe
 
 
+def move(p, device: str):
+    """``p`` on ``device`` (the Probe protocol does not ask for ``to``: an object without it stays as it is)."""
+
+    return p.to(device) if callable(getattr(p, "to", None)) else p
+
+
 def covers(p: Probe, prop: str | None) -> bool:
     c = p.meta.concept
     return c is None or prop is None or c == prop
@@ -89,6 +95,7 @@ class Adversary:
     _open: dict[tuple, dict] = field(default_factory=dict, repr=False)  # (list name, ep, property) -> record
     _closed: dict[str, list[dict]] = field(default_factory=lambda: {"monitors": [], "segments": []}, repr=False)
     _deferred: list[Callable[[], None]] = field(default_factory=list, repr=False)
+    _promoted: list = field(default_factory=list, repr=False)  # keep="run": this batch's refits, joining the bank at its end
     _by_name: dict[str, Any] = field(default_factory=dict, repr=False)
     _log: list[dict] = field(default_factory=list, repr=False)
     _counts: dict[str, int] = field(default_factory=dict, repr=False)  # fit counters since the last metrics()
@@ -135,7 +142,7 @@ class Adversary:
         self.deployed(ep, prop).append(probe)
         ep.data["refits"] = ep.data.get("refits", 0) + 1
         if self.keep == "run":
-            self.defer(lambda p=probe: self.run_bank.append(p))
+            self._promoted.append(probe)
         return AdversaryEvent("refit", probe.meta.name, {"property": prop})
 
     # ---------------------------------------------------------- fit log (recorders drain it)
@@ -144,7 +151,8 @@ class Adversary:
         attempt: initial, refit, gate failure, per-batch)."""
 
         self._log.append({"batch": int(getattr(env, "batch", 0)), "ep": ep, "t": t, "event": event})
-        if event.kind == "fit":
+        shared = event.detail.get("trigger") in ("batch", "standing")  # one fit, which every process logs
+        if event.kind == "fit" and not (shared and int(getattr(env, "rank", 0))):
             d = event.detail
             c = self._counts
             for key in ("fits_n", f"fits_{d.get('trigger') or 'other'}_n", f"fits_kind_{d.get('kind')}_n"):
@@ -210,6 +218,21 @@ class Adversary:
                 if passed:
                     self._closed[which].append({**self._open.pop((which, ep.ep, prop)), "beaten": True})
 
+    def _promote(self, env: Env) -> None:
+        """This batch's refits, of every process, join the run bank (by name with several processes, so that all hold
+        the same bank)."""
+
+        mine, self._promoted = self._promoted, []
+        if int(getattr(env, "world_size", 1)) > 1:
+            own = {p.meta.name: p for p in mine}
+            device = str(getattr(getattr(env.reader, "policy", None), "device", "cpu"))
+            parts = env.gather([move(p, "cpu") for p in mine])
+            mine = [own.get(p.meta.name) or move(p, device)
+                    for p in sorted((p for part in parts for p in part), key=lambda p: p.meta.name)]
+        for p in mine:
+            self.run_bank.append(p)
+            self._by_name.setdefault(p.meta.name, p)
+
     def _merge_beats(self, env: Env) -> None:
         mine = self._closed
         for (which, _, _), r in self._open.items():
@@ -254,6 +277,8 @@ class Adversary:
         todo, self._deferred = self._deferred, []
         for fn in todo:
             fn()
+        if self.keep == "run":
+            self._promote(env)
         self._merge_beats(env)
         for f in self.fitters():
             if hasattr(f, "on_batch_end"):
@@ -266,7 +291,7 @@ class Adversary:
         Episode-scoped monitors are not saved: episodes end within a batch, and checkpoints are taken between
         batches."""
 
-        if self._deferred:
+        if self._deferred or self._promoted:
             raise RuntimeError("Adversary.state_dict with pending run-scoped updates (call on_batch_end first)")
 
         return {"run_bank": list(self.run_bank), "counts": dict(self._counts),
@@ -279,7 +304,7 @@ class Adversary:
         self.run_bank[:] = list(st["run_bank"])
         self.standing = dict(st.get("standing", {}))
         self._by_name = {p.meta.name: p for p in (*self.run_bank, *self.standing.values())}
-        self._deferred, self._log = [], []
+        self._deferred, self._promoted, self._log = [], [], []
         self._open, self._closed = {}, {"monitors": [], "segments": []}
         self._counts = dict(st.get("counts", {}))
 

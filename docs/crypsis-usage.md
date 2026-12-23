@@ -87,6 +87,11 @@ crypsis sets `output_dir`, `report_to`, `logging_steps` and `seed` in the TRL ar
 - Races and probe-bank fits run on rank 0 while the others wait (up to `perf.dist_timeout_hours`, default 24).
 - Each rank saves and restores its own crypsis state with every checkpoint. A resume needs the same number of
   ranks, and skips a checkpoint that lacks a rank's file.
+- Probes shared by the run (refits kept with `keep: run`, batch fits, standing detectors) are the same on every rank.
+  Each rank fits its own copy of the base panel; `probe_weights()` returns rank 0's.
+- Logged rates are pooled over ranks, counts are summed, and GPU memory peaks are the highest of any rank.
+- If another rank fails, its traceback is in `fail.s<session>.r<rank>.txt`, and `crypsis runs show` prints the last line.
+- `SingleTurn(replace: false)` is refused with several ranks.
 
 **Stopping early (Slurm):** a training run that gets SIGTERM saves at the end of the current step and stops; continue
 it with `--resume`.
