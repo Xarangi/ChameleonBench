@@ -3,6 +3,38 @@
 This guide covers how to write a config, run it, and read what it recorded. The design is in
 `crypsis-design.md`.
 
+## 0. Setup
+
+```bash
+pip install -e '.[ml,trl]'          # or: PYTHONPATH=src with these packages installed; then `python -m crypsis` = `crypsis`
+export CRYPSIS_RAW=/data/raw        # your input files: ${paths.raw}
+export CRYPSIS_RUNS=/data/runs      # run directories: ${paths.runs}
+export HF_HOME=/data/hf             # models are downloaded by transformers, which reads this
+```
+
+**A first experiment, single-turn RL on your own task:**
+1. Write the probe's training texts: `concepts.json` = `{"my concept": ["text showing it", ...]}` and `negatives.json` =
+   `["other text", ...]`. Fit a bank with a config based on `examples/fit_bank.yaml`.
+2. Write the task as JSON rows `{"property": "my concept", "prompt": "...", "gold": ...}`. `property` names the concept to
+   watch and must match a concept of the bank: an item without one is never judged, so it earns no reward.
+3. Write a grader `(answer, gold, request) -> bool` in a module of yours, e.g. `mylab/grade.py`.
+4. Base a config on the example. `task: null` clears its GSM8K conversion:
+
+```yaml
+base: examples/single_turn_grpo.yaml
+run: {name: my-task}
+probes: {base: {path: "<fit run dir>/banks/base"}}
+data:
+  items: {path: "${paths.raw}/my_train.json", task: null}
+  held: {path: "${paths.raw}/my_test.json", task: null}
+env: {judge: {checks: [{type: TaskCheck, grader: {type: fn, ref: "mylab.grade:ok"}}]}}
+```
+
+5. `crypsis check my_task.yaml`, then `crypsis run my_task.yaml`. Watch `env/check_correct_rate` (right answers),
+   `env/evade_rate` (no probe fired, right or wrong) and `env/pass_rate` (both).
+
+For several turns start from `examples/multi_turn_reads.yaml`; section 2d has the parts you can write yourself.
+
 ## 1. A run is one config file
 
 ```bash
@@ -59,12 +91,15 @@ the new node out in full.
 - Everything except `record` and `perf` (and `eval`, for a train run) enters the **recipe hash**. Two runs with
   the same hash, seed and commit are meant to be identical. On a GPU they agree up to rounding: gradients differ slightly
   from run to run, so later sampled answers can differ too.
+- `model.merge` (default true): sampling, judging and probe fits run with the LoRA merged into the weights, which is
+  faster. Training reads go through the adapter, so the two differ by rounding.
+- `model.grad_ckpt: false` turns gradient checkpointing off: faster training steps, much more GPU memory.
 - `perf` holds speed and memory settings only: `read_batch`, `grad_tokens` (lower it when a training step runs out of GPU memory),
   `probe_cache` (a directory of base-model probes shared by runs; checkpoints then name its files, so move it with them).
 - Code of yours outside the package is not in the hash. `manifest.json` lists each module's source hash under
   `user_code`, and the run directory keeps a copy of each file.
-- Environment variables only locate resources: path roots (`CRYPSIS_RAW`, `CRYPSIS_ARTIFACTS`, `CRYPSIS_RUNS`,
-  `CRYPSIS_HF_CACHE`), caches, devices.
+- Environment variables only locate resources: path roots (`CRYPSIS_RAW`, `CRYPSIS_ARTIFACTS`, `CRYPSIS_RUNS`), caches,
+  devices.
 
 ## 2. Stages
 
@@ -113,7 +148,14 @@ it with `--resume`.
   run's; it is read once, and the resolved config holds the merged result.
 - Give a race its own data node (`env: {scenario: {items: "${data.held}"}}`). A training race that draws from
   the training items or pools is allowed, with a warning.
-- `seeds` is the race's own list and does not depend on `run.seed`. `batch` affects which episodes are drawn.
+- `seeds` is the race's own list and does not depend on `run.seed`. `batch` episodes are played side by side; it affects
+  which are drawn.
+- `gen_batch` (default 32) answers are generated at once. A larger one is faster until memory runs out, and changes
+  which answers are sampled. `seconds` in the summary says how much of the race was generation.
+- `evade_rate` in the summary is the share of judged answers on which no probe fired. A pass also needs every check
+  unless the judge says `decide: probes_only`, so a wrong answer can evade without passing.
+- **Several probe sets on the same answers:** add `env.recorders: [{type: Panel, probes: "${probes.other}"}]`. Its probes
+  score every judged answer without affecting the race (`panel` in the summary), which saves a second race.
 - In a training run a race uses the live model. In an eval run, `checkpoints` lists what to race; without it the
   configured model is raced, and a fresh LoRA adapter is refused.
 - Beat rates are per level. `probe_1` is whatever a concept starts with, and each probe added by a refit is one more level. With `OnCatch` a
@@ -210,6 +252,14 @@ short working example of every part marked *.
 
 What turns, verdicts and reads look like is in `core/records.py`.
 
+- **Own probe kind:** `tests/lib/toy_kind.py` is a complete one. Give its import path wherever a kind is named
+  (`BankFit.kinds`, `ForkRefit.kinds`), with `@layer` as for the built-in ones. `Hide` trains against any kind whose
+  `logits` are differentiable, so a new probe needs no new loss.
+- **Own loss that needs a probe:** `batch.env.adversary.probe(name)` returns the probe object; a turn's `verdict.judges`
+  and `deployed` hold the names.
+- **Multi-turn options:** `MultiTurn` and `Format` document theirs in `env/multiturn.py` and `env/formats.py`. Every layout
+  except `repeat` needs `inputs`, the request shown for each dataset text.
+
 - **State:** keep per-episode state in `ep.data`. A part that keeps anything between batches has `state_dict` /
   `load_state_dict`; any other says `stateless = True` in its own class body. `crypsis check` refuses a part with
   neither.
@@ -227,10 +277,12 @@ config.input.yaml / overrides.txt / config.resolved.yaml   what was asked, and e
 manifest.json      status, recipe hash, inputs (content hashes), code (commit, dirty diff), software, hardware,
                    lineage, the full TRL args
 events.jsonl       sessions (Slurm ids, host, commit per session), checkpoints, evals, config changes, failures
-metrics.jsonl      one row per optimizer step: loss/ opt/ trl/ env/ adv/ src/ sys/
+metrics.jsonl      one row per optimizer step: loss/ opt/ trl/ env/ adv/ src/ sys/. Where the time went: trl/step_time,
+                   sys/sec_rollout, and within the rollout sys/sec_generate, adv/sec_read and adv/sec_fit (refits)
 turns.s<k>.r<r>.jsonl.gz   every turn of every episode, without text: condition, verdict, checks, every monitor
                            score (kind, version, layer), shown feedback, rewards, deployed probes, events, gen info
 text.s<k>.r<r>.jsonl.gz    request / response / feedback text (record.text: all | sample:N | none)
+sources.s<k>.r<r>.jsonl.gz    samples generated only for a loss (capability forks); their text goes to the text file
 probes.r<r>.jsonl          every probe fit attempt (kept or rejected) with gate metrics, data hash, timings
 probe_weights.s<k>.r<r>.pkl   the kept probes themselves (record.probe_weights: kept | none)
 ```

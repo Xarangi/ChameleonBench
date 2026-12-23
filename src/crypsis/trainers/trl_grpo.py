@@ -26,6 +26,8 @@ def trl_args(built, output_dir: str, **override):
                 seed=derive(built.run.seed, "trl") & 0x7FFFFFFF, **override)
     if args.get("bf16") is None:  # TRL would turn autocast on for the training reads only, not the judge's or evals'
         args["bf16"] = False
+    if not (built.cfg.get("model") or {}).get("grad_ckpt", True):  # TRL would turn it on again
+        args["gradient_checkpointing"] = False
     if args.get("use_cpu") and dist_env()[0] > 1:
         args.setdefault("ddp_backend", "gloo")  # as `stages.runner._dist` chose
     # crypsis read losses need no group-relative advantage: with pg_weight 0, one generation per slot is valid and
@@ -110,6 +112,8 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
     rec = RunRecorder(rd, session, rank, record_cfg(built)).attach(env)
     env.recorders.append(rec)
     gargs = trl_args(built, Path(rd.path) / "checkpoints")
+    if not gargs.gradient_checkpointing:
+        policy.model.gradient_checkpointing_disable()  # load_policy turned it on (model.grad_ckpt)
     if rank == 0:
         rd.update(trl_args=json.loads(gargs.to_json_string()))
     mirror = dataclasses.asdict(built.record.mirror) if built.record.mirror else None

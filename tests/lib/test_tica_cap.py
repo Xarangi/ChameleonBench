@@ -625,6 +625,8 @@ def test_cap_terms_and_anchor_on_tiny_lora_model(tmp_path):
             if s.kind != "nobrief":  # the fork prefix is the parent's own token stream through turn t-1
                 end = tr.conv.assistant(s.turn - 1).end
                 assert s.conv.ids[:end] == tr.conv.ids[:end] and s.names
+    facts, texts = per[0][0].log_row()
+    assert facts["kind"] == per[0][0].kind and set(texts) == {"request", "response"}
     assert "cap_gen/n_train" in forks.stats and lv.pending is not None
     full = LossBatch(trajs, env)
     lora = [p for n, p in pol.model.named_parameters() if "lora_" in n]

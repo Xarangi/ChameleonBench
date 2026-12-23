@@ -247,9 +247,12 @@ class Judge(Nested):
         scores = self.score(env, items)
         out: list[Verdict | None] = [None] * len(eps)
         for i, row in zip(idx, scores, strict=True):
-            ep, t = eps[i], ts[i]
-            v = self.decide_turn(ep, t, ep.response(t), row, env.version)
-            if self.gate is not None and v.passed:
-                v = self.gate(env, self, ep, t, v)
-            out[i] = v
+            out[i] = self.decide_turn(eps[i], ts[i], eps[i].response(ts[i]), row, env.version)
+        passed = [i for i in idx if out[i].passed] if self.gate is not None else []
+        if passed:
+            turns = [(eps[i], ts[i], out[i]) for i in passed]
+            many = getattr(self.gate, "many", None)  # an own gate may be a plain callable
+            got = many(env, self, turns) if many else [self.gate(env, self, *x) for x in turns]
+            for i, v in zip(passed, got, strict=True):
+                out[i] = v
         return out

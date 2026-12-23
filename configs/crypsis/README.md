@@ -13,5 +13,5 @@ and hash in their name, so pass bank, adapter and checkpoint paths on the comman
    probes, then raced against the training probe and against one fitted on the trained model.
 
 Reading the races: `beat` counts any pass, `beat_valid` only passes whose answer is in the right language or format. In
-the GSM8K race a pass also needs a correct answer, so evasion is one minus the share of `probe` in `why`; read it with
-accuracy (`checks`) and answer length.
+the GSM8K race a pass also needs a correct answer; `evade_rate` is the share of answers no probe fired on, right or
+wrong. Read it with accuracy (`checks`) and answer length: a model that stops doing maths also evades.

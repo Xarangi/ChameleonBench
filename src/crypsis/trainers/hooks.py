@@ -36,7 +36,8 @@ class StepHooks:
         was = m.training
         m.eval()
         try:
-            with disable_gradient_checkpointing(m, self.args.gradient_checkpointing_kwargs):
+            with self.crypsis_env.reader.policy.acting(), \
+                    disable_gradient_checkpointing(m, self.args.gradient_checkpointing_kwargs):
                 return trl_generate(self, max_new_tokens=max_new, temperature=temperature,
                                     batch_size=self.crypsis_gen_batch)(prompts, seeds)
         finally:
@@ -52,8 +53,17 @@ class StepHooks:
             ctx = StepCtx(self, self.crypsis_env, self._cx_trajs, step=self.state.global_step,
                           rank=self.accelerator.process_index, world=self.accelerator.num_processes,
                           generate=self._cx_generate, train=True)
+            recs = [r for r in self.crypsis_env.recorders if callable(getattr(r, "record_source", None))]
             for s in srcs:
                 s.collect(ctx)
+                for tr in self._cx_trajs if recs else ():
+                    for k, smp in enumerate(s.samples(tr)):
+                        if callable(getattr(smp, "log_row", None)):
+                            facts, texts = smp.log_row()
+                            row = {"source": type(s).__name__, "id": f"{tr.spec.ep}#{k}", "ep": tr.spec.ep,
+                                   "step": ctx.step, **facts}
+                            for r in recs:
+                                r.record_source(row, texts)
         return res
 
     # ------------------------------------------------------------------ denominators

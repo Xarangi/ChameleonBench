@@ -132,6 +132,9 @@ def fit_logistic_many(
             L = torch.linalg.cholesky(H + 1e-10 * torch.eye(d + 1, dtype=H.dtype, device=dev))
         step = torch.cholesky_solve(g[..., None], L)[..., 0]
         f0, slope = obj(th), (g * step).sum(1)
+        if bool((slope <= 1e-12 * f0.clamp(min=1.0)).all()):  # rounding can keep max |grad| above tol for ever:
+            th = th - step  # what is left to gain is below the objective's precision, so one full step ends it
+            break
         t = torch.ones(F, dtype=torch.float64, device=dev)
         for _ in range(40):  # backtracking (Armijo), per problem
             cand = th - t[:, None] * step

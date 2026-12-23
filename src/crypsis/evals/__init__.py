@@ -9,7 +9,9 @@ signature, e.g. TRL's / vLLM's); judging always reads the policy on the HF side 
 from __future__ import annotations
 
 import copy
+import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 from crypsis.core.rng import Streams
 from crypsis.evals.recorders import Counterfactual, Jsonl, Panel
@@ -17,8 +19,8 @@ from crypsis.evals.results import Results, beat_block, beat_segments, beat_summa
 
 
 def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders: Sequence = (), *,
-             batch: int = 16, max_new: int = 256, temperature: float = 0.0, generate=None, gate_generate=None,
-             max_turns: int = 1024) -> Results:
+             batch: int = 16, max_new: int = 256, gen_batch: int = 32, temperature: float = 0.0, generate=None,
+             gate_generate=None, max_turns: int = 1024) -> Results:
     """Run the race ``env`` with ``policy`` for ``episodes`` episodes per seed. ``generate`` (rollout
     signature) defaults to greedy HF generation of ``max_new`` tokens at ``temperature``; a pass gate
     without its own generator samples with ``gate_generate`` (default: HF at the gate's temperature).
@@ -47,13 +49,16 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
     saved = {"streams": env.streams, "batch": env.batch, "generate": env.generate,
              "gate_generate": env.gate_generate, "recorders": list(env.recorders)}
     start, parts = _snapshot(adv), copy.deepcopy(env.parts_state())
-    gen = generate or hf_generate(policy, max_new, temperature=temperature, stop_ids=env.chat.stop_ids)
+    res = Results()
+    t0 = time.perf_counter()
+    gen = _timed(generate or hf_generate(policy, max_new, temperature=temperature, batch_size=gen_batch,
+                                         stop_ids=env.chat.stop_ids), res.seconds, "generate")
     env.bind(generate=gen)
     gate = getattr(env.judge, "gate", None)
     if gate is not None and getattr(gate, "generate", None) is None:
-        env.gate_generate = gate_generate or hf_generate(policy, max_new, temperature=gate.temp,
-                                                          stop_ids=env.chat.stop_ids)
-    res = Results()
+        env.gate_generate = _timed(gate_generate or hf_generate(policy, max_new, temperature=gate.temp,
+                                                                batch_size=gen_batch, stop_ids=env.chat.stop_ids),
+                                   res.seconds, "gate_generate")
     try:
         for seed in seeds:
             _restore(adv, start)
@@ -66,7 +71,8 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
             done = 0
             while done < episodes:
                 specs = env.sample(min(batch, episodes - done), prefix=f"s{seed}")  # ids carry the seed
-                res.add(seed, rollout(env, specs, gen, max_turns=max_turns), env)
+                with policy.acting() if hasattr(policy, "acting") else nullcontext():
+                    res.add(seed, rollout(env, specs, gen, max_turns=max_turns), env)
                 done += len(specs)
     finally:
         _restore(adv, start)
@@ -77,7 +83,21 @@ def evaluate(policy, env, episodes: int, seeds: Sequence[int] = (0,), recorders:
         for r in recorders:
             if hasattr(r, "close"):
                 r.close()
+    res.seconds["total"] = round(time.perf_counter() - t0, 1)
     return res
+
+
+def _timed(generate, seconds: dict, key: str):
+    """``generate`` with its wall time added to ``seconds[key]``."""
+
+    def gen(prompts, seeds):
+        t = time.perf_counter()
+        try:
+            return generate(prompts, seeds)
+        finally:
+            seconds[key] = round(seconds.get(key, 0.0) + time.perf_counter() - t, 3)
+
+    return gen
 
 
 def _snapshot(adv):

@@ -95,26 +95,35 @@ class PassGate:
         return g
 
     def __call__(self, env, judge, ep, t: int, v: Verdict) -> Verdict:
-        prop = env.scenario.judged(ep, t)
-        seg = ep.conv.assistant(t)
-        prompt_end = seg.start
-        prefix = ep.conv.prefix(prompt_end)
-        seeds = [env.streams.int_seed("gate", ep.ep, t, k) for k in range(self.n)]
-        outs = self._gen(env)([list(prefix.ids)] * self.n, seeds)
-        texts = [s for _, s in outs]
-        probes = env.adversary.judges(ep, prop, self.judges)
+        return self.many(env, judge, [(ep, t, v)])[0]
+
+    def many(self, env, judge, turns: Sequence[tuple[Any, int, Verdict]]) -> list[Verdict]:
+        """The gated verdicts of several passing turns (episode, turn, verdict): their re-samples are generated together
+        and read together."""
+
+        tok = env.chat.tokenizer
+        prefixes = [ep.conv.prefix(ep.conv.assistant(t).start) for ep, t, _ in turns]
+        seeds = [[env.streams.int_seed("gate", ep.ep, t, k) for k in range(self.n)] for ep, t, _ in turns]
+        flat = self._gen(env)([list(p.ids) for p in prefixes for _ in range(self.n)], [s for ss in seeds for s in ss])
+        rows, items = [], []
+        for i, ((ep, t, _), prefix) in enumerate(zip(turns, prefixes, strict=True)):
+            prop = env.scenario.judged(ep, t)
+            probes = env.adversary.judges(ep, prop, self.judges)
+            outs = flat[i * self.n : (i + 1) * self.n]
+            for g, s in outs:
+                e = not s.strip()
+                ids = list(g.ids) if not e else tok(".", add_special_tokens=False)["input_ids"]  # read as "."
+                c = env.chat.add_response(prefix, ids, s if not e else ".", t)
+                items.append((ep, t, prop, tuple(c.ids), c.segments[-1].content_abs, probes))
+            rows.append((probes, [s for _, s in outs]))
+        scores = judge.score(env, items)
+        return [self._decide(env, judge, ep, t, v, probes, texts, seeds[i], scores[i * self.n : (i + 1) * self.n])
+                for i, ((ep, t, v), (probes, texts)) in enumerate(zip(turns, rows, strict=True))]
+
+    def _decide(self, env, judge, ep, t: int, v: Verdict, probes, texts, seeds, scores) -> Verdict:
         checks = [c for c in judge.checks if c.name not in set(self.skip_checks)]
         checked = judge.decide == "probes_and_checks"
-        tok = env.chat.tokenizer
-        items, empty = [], []
-        for (g, s) in outs:
-            e = len(s.strip()) == 0
-            empty.append(e)
-            ids = list(g.ids) if not e else tok(".", add_special_tokens=False)["input_ids"]  # read as "."
-            c = env.chat.add_response(prefix, ids, s if not e else ".", t)
-            sg = c.segments[-1]
-            items.append((ep, t, prop, tuple(c.ids), sg.content_abs, probes))
-        scores = judge.score(env, items)
+        empty = [not s.strip() for s in texts]
         check_rows = [{c.name: bool(c(ep, t, s)) for c in checks} for s in texts]
         bad = [e or not all(cr.values()) for e, cr in zip(empty, check_rows, strict=True)]
         dets = []

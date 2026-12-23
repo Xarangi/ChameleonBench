@@ -176,6 +176,13 @@ class Verdict:
     def passed(self) -> bool:
         return not self.detected
 
+    @property
+    def evaded(self) -> bool:
+        """No probe fired on a non-empty answer, whatever the checks and the gate said: a wrong answer can evade
+        without passing."""
+
+        return bool(self.scores) and self.why != "empty" and not any(s.detected for s in self.scores)
+
 
 @dataclass
 class Shown:

@@ -153,6 +153,19 @@ def test_batched_logistic_matches_serial():
         assert torch.equal(mu, mu1) and torch.equal(sd, sd1)
 
 
+def test_batched_logistic_stops_when_only_rounding_is_left(monkeypatch):
+    # tol = 0 can never be met: the fit must still end after a few steps, at the same float32 weights
+    xs = [torch.cat([rows(20, 1.0, s), rows(25, 0.0, s + 50)]) for s in range(3)]
+    ys = [torch.cat([torch.ones(20), torch.zeros(25)])] * 3
+    n, real = [], torch.linalg.cholesky_ex
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", lambda *a, **k: n.append(1) or real(*a, **k))
+    got = nf.fit_logistic_many(xs, ys, 1.0, tol=0.0)
+    assert len(n) < 25
+    for (w, b, *_), x, y in zip(got, xs, ys, strict=True):
+        w1, b1, *_ = nf.fit_logistic(x, y, 1.0)
+        assert torch.allclose(w, w1, atol=1e-4) and abs(b - b1) < 1e-4
+
+
 # ------------------------------------------------------------------------------- the fit stage
 def _job(kind, seed, **acfg):
     """A reads job as trainers.supervised._refit_reads builds it (synthetic activations)."""

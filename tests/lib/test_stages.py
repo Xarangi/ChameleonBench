@@ -488,6 +488,7 @@ def test_source_generations_follow_gen_batch(monkeypatch):
     monkeypatch.setattr(U, "disable_gradient_checkpointing", lambda *a, **k: nullcontext())
     monkeypatch.setattr(T, "trl_generate", lambda tr, **k: (seen.append(k), lambda p, s: p)[1])
     model = SimpleNamespace(training=True, eval=lambda: None, train=lambda was: None)
-    tr = SimpleNamespace(model=model, args=SimpleNamespace(gradient_checkpointing_kwargs=None), crypsis_gen_batch=4)
+    tr = SimpleNamespace(model=model, args=SimpleNamespace(gradient_checkpointing_kwargs=None), crypsis_gen_batch=4,
+                         crypsis_env=SimpleNamespace(reader=SimpleNamespace(policy=SimpleNamespace(acting=nullcontext))))
     StepHooks._cx_generate(tr, [[1]], [0], max_new=8, temperature=1.0)
     assert seen[0]["batch_size"] == 4

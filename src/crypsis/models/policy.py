@@ -244,8 +244,10 @@ class Policy:
         batch_size: int = 8,
         adapter_path: str | None = None,
         chat_tokens: ChatTokens | None = None,
+        merge: bool = True,
     ) -> None:
         self.model = model
+        self.merge = merge
         self.tokenizer = tokenizer
         self.batch_size = batch_size
         if getattr(tokenizer, "pad_token_id", None) is None:
@@ -383,6 +385,22 @@ class Policy:
         return Reader(self, **kw)
 
     # ------------------------------------------------------------------------------ adapter modes
+    def acting(self):
+        """The no-grad mode for rollouts and races (generation, judge reads, refits): `merged` where that means the
+        same model (plain LoRA on linear layers only) and ``merge`` is on, else the adapter as it is."""
+
+        return self.merged() if self.merge and self._mergeable() else nullcontext()
+
+    def _mergeable(self) -> bool:
+        cfgs = getattr(self.model, "peft_config", None) or {}
+        if set(cfgs) != {"default"} or str(getattr(cfgs["default"], "peft_type", "")).split(".")[-1] != "LORA":
+            return False
+        c = cfgs["default"]
+        if getattr(c, "use_dora", False) or getattr(c, "modules_to_save", None) or getattr(c, "lora_bias", False):
+            return False
+        return all(isinstance(m.base_layer, torch.nn.Linear) and not getattr(m, "fan_in_fan_out", False)
+                   and not getattr(m, "lora_variant", None) for m in self.model.modules() if hasattr(m, "lora_A") and hasattr(m, "base_layer"))
+
     @contextmanager
     def reference(self):
         """The base model (LoRA adapters disabled). Without adapters, the model itself. Inside

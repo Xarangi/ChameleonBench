@@ -179,8 +179,11 @@ def trl_generate(trainer, *, max_new_tokens: int, temperature: float | None = No
     from crypsis.core.records import GenMeta
 
     def gen(prompts: list[list[int]], seeds: list[int]):
+        import time
+
         from trl.models.utils import unwrap_model_for_generation
 
+        t0 = time.perf_counter()
         tok = trainer.processing_class
         dev = trainer.accelerator.device
         pad = tok.pad_token_id if tok.pad_token_id is not None else trainer.eos_token_ids[0]
@@ -212,6 +215,8 @@ def trl_generate(trainer, *, max_new_tokens: int, temperature: float | None = No
                     k = next((j for j, t in enumerate(row) if t in ends), len(row))
                     res.append((GenMeta(row[:k], None, sd, ver, k < len(row)),
                                 tok.decode(row[:k], skip_special_tokens=True)))
+        pend = trainer.__dict__.setdefault("_cx_pending", {})
+        pend["sys/sec_generate"] = round(pend.get("sys/sec_generate", 0.0) + time.perf_counter() - t0, 3)
         return res
 
     return gen
@@ -240,7 +245,8 @@ def make_rollout_func(env, *, max_turns: int, turn_tokens: int, temperature: flo
             specs.append(type(base)(gid, base.property, base.brief, base.text, base.ep, dict(base.fields)))
         model.eval()
         try:
-            with disable_gradient_checkpointing(model, trainer.args.gradient_checkpointing_kwargs):
+            with env.reader.policy.acting(), \
+                    disable_gradient_checkpointing(model, trainer.args.gradient_checkpointing_kwargs):
                 gen = trl_generate(trainer, max_new_tokens=turn_tokens, temperature=temperature, top_p=top_p,
                                    batch_size=gen_batch)
                 trajs = env_rollout_lockstep(env, specs, gen, max_turns=max_turns)

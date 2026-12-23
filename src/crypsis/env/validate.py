@@ -117,8 +117,9 @@ def _all_parts(env):
 
 
 def problems(env) -> list[str]:
+    from crypsis.env.adversary import BaseBank, covers
     from crypsis.env.judge import TaskCheck
-    from crypsis.env.reward import CheckPassed
+    from crypsis.env.reward import CheckPassed, Evade
     from crypsis.env.scenario import SingleTurn
 
     out: list[str] = []
@@ -153,6 +154,17 @@ def problems(env) -> list[str]:
         for t in env.reward.terms:
             if isinstance(t, CheckPassed) and t.check not in names:
                 out.append(f"reward term {t.name!r} reads check {t.check!r}, not a judge check ({names})")
+            if isinstance(t, Evade) and t.needs is not None and t.needs not in names:
+                out.append(f"reward term {t.name!r} needs check {t.needs!r}, not a judge check ({names})")
+        if isinstance(sc, SingleTurn) and not any(it.get("property") for it in sc.items):
+            out.append("no SingleTurn item has a 'property' (the concept the probes watch), so no turn is judged and "
+                       "every reward is 0")
+    if adv is not None and isinstance(adv.initial, BaseBank) and isinstance(sc, SingleTurn):
+        props = {it["property"] for it in sc.items if it.get("property")}
+        miss = sorted(p for p in props if not any(covers(q, p) for q in adv.run_bank))
+        if miss:
+            out.append(f"no probe covers the item properties {miss[:5]}: the bank has "
+                       f"{sorted({str(q.meta.concept) for q in adv.run_bank})[:20]}")
     for c in checks:
         if isinstance(c, TaskCheck) and isinstance(sc, SingleTurn):
             miss = sum(1 for it in sc.items if c.field not in it)

@@ -78,7 +78,8 @@ class RaceSection:
     read once, when the config is built, and the resolved config holds the merged result (``inherit: false``).
     ``episodes`` per seed; ``seeds``: the race's own list, used as written (not derived from ``run.seed``);
     ``batch`` (it sets stream keys, so it changes which episodes are drawn); greedy or sampled generation of
-    ``max_new`` tokens. ``checkpoints`` (eval runs only): each ``<run dir or id>@<step>``, adapter directory or ``base``
+    ``max_new`` tokens, at most ``gen_batch`` answers (turns, or gate re-samples) per generate call: a larger one is
+    faster and takes more memory. ``checkpoints`` (eval runs only): each ``<run dir or id>@<step>``, adapter directory or ``base``
     (no adapter) is raced; empty = the model as configured. In a training run the race always uses the current model."""
 
     base: str | None = None
@@ -88,6 +89,7 @@ class RaceSection:
     seeds: list[int] = field(default_factory=lambda: [0])
     batch: int = 16
     max_new: int = 256
+    gen_batch: int = 32
     temperature: float = 0.0
     checkpoints: list = field(default_factory=list)
 

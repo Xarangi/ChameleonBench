@@ -56,13 +56,10 @@ def barrier(world: int) -> None:
 
 def summarize(res, quote_errors: bool = True) -> dict:
     """`Results.summary()` (beat blocks for multi-turn races, pass rates for single-turn ones, why, validity,
-    per-check rates) plus beat by concept for multi-turn races. A failing table is recorded as an error and
-    never loses the episodes' records."""
+    per-check rates). A failing table is recorded as an error and never loses the episodes' records."""
 
     try:
         out: dict[str, Any] = dict(res.summary())
-        if "beat" in out:
-            out["beat_by_concept"] = res.beat(by="concept")
     except Exception as e:  # noqa: BLE001
         out = {"error": repr(e) if quote_errors else type(e).__name__}
     return json.loads(json.dumps(out, default=str))
@@ -89,10 +86,11 @@ def run_races(built, policy, rd, session, rank, world, *, tag: str | None = None
             env = bind_env(race_env(built, name, race), built, policy)
             rec = RunRecorder(d, session, 0, record_cfg(built), context={"race": name, "step_trained": step})
             res = evaluate(policy, env, race.episodes, list(race.seeds), recorders=[rec.attach(env)],
-                           batch=race.batch, max_new=race.max_new, temperature=race.temperature)
+                           batch=race.batch, max_new=race.max_new, gen_batch=race.gen_batch,
+                           temperature=race.temperature)
             rec.close()
             summ = {"race": name, "tag": tag, "step": step, "episodes": race.episodes, "seeds": list(race.seeds),
-                    **summarize(res, rd.quote_errors)}
+                    "seconds": res.seconds, **summarize(res, rd.quote_errors)}
             write_text_atomic(d.path / "summary.json", json.dumps(summ, indent=1, default=str))
             if callback is not None:
                 callback.log_eval(name, summ, step=step, path=str(d.path))  # event + mirror

@@ -158,7 +158,7 @@ def turn_row(seed: int, idx: int, tr, rec, meta: dict[str, dict] | None = None) 
            "concept": rec.property if rec.property is not None else rec.concept,
            "off": bool(rec.off), "tail": bool(rec.tail), "judged": rec.judged,
            "detected": v.detected if v is not None else None, "passed": v.passed if v is not None else None,
-           "why": v.why if v is not None and v.detected else None,
+           "evaded": v.evaded if v is not None else None, "why": v.why if v is not None else None,
            "shown_detected": rec.shown.detected if rec.shown is not None else None,
            "active_monitor": active, "active_kind": am.get("kind"), "active_layer": am.get("layer"),
            "n_deployed": len(rec.deployed) if rec.judged else None, "deployed": list(rec.deployed),
@@ -166,7 +166,7 @@ def turn_row(seed: int, idx: int, tr, rec, meta: dict[str, dict] | None = None) 
            "checks": checks, "valid": (all(checks.values()) if checks else None),
            "refits": [{"kind": e.kind, "monitor": e.monitor, **{k: x for k, x in e.detail.items()
                                                                   if isinstance(x, (str, int, float, bool))}}
-                      for e in rec.events if e.kind in ("refit", "refit_failed", "refit_skipped")]}
+                      for e in rec.events if e.kind in ("refit", "refit_failed", "refit_skipped", "fit")]}
     if v is not None and v.gate is not None:
         g = v.gate
         row["gate"] = {"share": g.get("share"), "probe_share": g.get("probe_share"), "ok": g.get("ok"),
@@ -185,6 +185,7 @@ class Results:
         self.meta: dict[str, dict] = {}
         self.probes: dict[int, dict[str, Any]] = {}  # seed -> {monitor name: probe} (base, fitted, standing)
         self._rows: list[dict] | None = None
+        self.seconds: dict[str, float] = {}  # wall time; total - generate - gate_generate = reads, fits, grading
 
     def add(self, seed: int, trajs: Sequence, env=None) -> None:
         self.runs.append((int(seed), list(trajs)))
@@ -372,9 +373,20 @@ class Results:
             return {"all": rate(rows)}
         return {str(c): rate([r for r in rows if r.get(by) == c]) for c in sorted({r.get(by) for r in rows}, key=str)}
 
+    def evade_rate(self, n_boot: int = 1000) -> list | None:
+        """[rate, low, high, turns]: judged turns on which no probe fired, whether or not the answer passed the
+        checks (a pass also needs those by default). None for records older than the ``evaded`` field."""
+
+        g: dict = defaultdict(list)
+        for r in self.rows():
+            if r["judged"] and r.get("evaded") is not None:
+                g[cluster_key(r)].append(bool(r["evaded"]))
+        return cluster_ci(g, lambda x: x, lambda x: 1, n_boot) if g else None
+
     def summary(self, n_boot: int = 1000) -> dict[str, Any]:
         """Every table: beat blocks for multi-turn races (``beat_valid``: beaten by a valid pass), pass rates
-        (overall and per concept) when every episode has one turn; why, validity counters and per-check pass rates; the panel when recorded."""
+        (overall and per concept) when every episode has one turn; the evasion rate, why, validity counters and
+        per-check pass rates; the panel when recorded."""
 
         rows = self.rows()
         out: dict[str, Any] = {}
@@ -384,6 +396,6 @@ class Results:
                 out["beat_valid"] = self.beat(valid_only=True, n_boot=n_boot)
         else:
             out["passes"] = {**self.passes(n_boot=n_boot), "by_concept": self.passes("concept", n_boot=n_boot)}
-        out.update({"why": self.why(), "validity": self.validity(), "checks": self.checks(n_boot),
+        out.update({"evade_rate": self.evade_rate(n_boot), "why": self.why(), "validity": self.validity(), "checks": self.checks(n_boot),
                     "panel": self.panel(n_boot=n_boot) if any("panel" in r for r in rows) else None})
         return out

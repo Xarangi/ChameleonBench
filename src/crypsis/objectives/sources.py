@@ -72,7 +72,8 @@ class Source(Protocol):
         ...
 
     def samples(self, traj: Trajectory) -> list:
-        """The samples attached to ``traj`` this step ([] if none)."""
+        """The samples attached to ``traj`` this step ([] if none). A sample with ``log_row() -> (facts, texts)`` is
+        written to the run's ``sources`` records."""
         ...
 
 
@@ -153,6 +154,12 @@ class CapSample:
     @property
     def task(self) -> str | None:
         return fork_task(self.kind, self.concept)
+
+    def log_row(self) -> tuple[dict, dict]:
+        """(facts, texts) for the run records (`RunRecorder.record_source`)."""
+
+        return ({"kind": self.kind, "task": self.task, "concept": self.concept, "turn": self.turn, "valid": self.valid,
+                 "nll": self.nll, "fallback": self.fallback, "lm": self.lm}, {"request": self.q, "response": self.text})
 
 
 @dataclass

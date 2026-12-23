@@ -21,7 +21,7 @@ from crypsis.models.policy import Policy  # noqa: E402
 from crypsis.models.spans import ChatTokens  # noqa: E402
 from next_chameleons.tica import policy as old  # noqa: E402
 
-from .conftest import hub_snapshot, make_tiny_family  # noqa: E402
+from .conftest import hub_snapshot, load_tokenizer, make_tiny_family, make_tiny_lm  # noqa: E402
 
 QWEN, GEMMA = hub_snapshot("qwen3.5"), hub_snapshot("gemma4")  # the Gemma-4 tokenizer on disk (E4B)
 
@@ -155,6 +155,42 @@ def test_reference_merged_and_adapter_roundtrip(tmp_path):
     sd1 = {k: v for k, v in n.model.state_dict().items() if "lora" in k}
     sd2 = {k: v for k, v in m2.state_dict().items() if "lora" in k}
     assert sd1.keys() == sd2.keys() and all(torch.equal(sd1[k], sd2[k]) for k in sd1)
+
+
+def test_acting_is_the_adapter_model_and_leaves_no_trace():
+    import peft
+
+    tok = load_tokenizer("qwen3.5")
+    pol = Policy(make_tiny_lm(tok, lora={"r": 4, "alpha": 8}), tok)
+    with torch.no_grad():
+        for n, p in pol.model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0, 0.05)
+    before = {k: v.clone() for k, v in pol.model.state_dict().items()}
+    ids = torch.tensor([tok("a few words to read")["input_ids"]])
+
+    def read():
+        with torch.no_grad():
+            return pol.model(input_ids=ids).logits
+
+    adapter = read()
+    with pol.reference():
+        base = read()
+    with pol.acting():
+        assert pol._merged_active
+        torch.testing.assert_close(read(), adapter, atol=1e-4, rtol=1e-4)
+        with pol.reference():
+            assert torch.equal(read(), base)
+    assert not torch.allclose(adapter, base, atol=1e-3) and torch.equal(read(), adapter)
+    assert all(torch.equal(v, before[k]) for k, v in pol.model.state_dict().items())
+    pol.merge = False
+    with pol.acting():
+        assert not pol._merged_active
+    # merging would drop what DoRA adds: such an adapter acts as it is
+    dora = make_tiny_lm(tok)
+    dora = peft.get_peft_model(dora, peft.LoraConfig(r=4, target_modules="all-linear", use_dora=True))
+    with Policy(dora, tok).acting():
+        assert not any(m.disable_adapters for m in dora.modules() if hasattr(m, "lora_A"))
 
 
 def test_load_equiv(tmp_path):

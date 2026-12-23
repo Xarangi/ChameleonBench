@@ -155,6 +155,8 @@ class Adversary:
         if event.kind == "fit" and not (shared and int(getattr(env, "rank", 0))):
             d = event.detail
             c = self._counts
+            for k in ("sec_read", "sec_fit"):
+                c[k] = c.get(k, 0.0) + float(d.get(k) or 0.0)
             for key in ("fits_n", f"fits_{d.get('trigger') or 'other'}_n", f"fits_kind_{d.get('kind')}_n"):
                 c[key] = c.get(key, 0) + 1
                 if d.get("kept"):

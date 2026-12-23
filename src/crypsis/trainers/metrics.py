@@ -40,6 +40,7 @@ def env_metrics(trajs: Sequence) -> dict[str, float]:
         out["env/beaten_frac"] = Ratio(sum(bool(getattr(tr, "beaten", False)) for tr in trajs), len(trajs))
     if judged:
         out["env/pass_rate"] = Ratio(sum(r.verdict.passed for r in judged), len(judged))
+        out["env/evade_rate"] = Ratio(sum(r.verdict.evaded for r in judged), len(judged))
         out["env/deployed_mean"] = Ratio(sum(len(r.deployed) for r in judged), len(judged))
         for why, n in Counter(r.verdict.why for r in judged).items():
             out[f"env/why_{why}_n"] = float(n)

@@ -206,7 +206,7 @@ class Gen:
     def __call__(self, prompts, seeds):
         self.seeds.append(list(seeds))
         return [(GenMeta(FakeChat.tokenizer(t)["input_ids"], None, s, 0, True), t)
-                for t, s in zip(self.texts, seeds, strict=True)]
+                for t, s in zip(self.texts * (len(seeds) // len(self.texts)), seeds, strict=True)]
 
 
 @pytest.mark.parametrize("texts,why", [(["aaaa"] * 4, None), (["aaaa", "zzzz", "zzzz", "aaaa"], "gate_probe"),
@@ -319,6 +319,19 @@ def test_step_many_equals_step_with_refits_and_gate():
                 assert (ra.verdict.why, ra.verdict.judges, ra.verdict.scores) == (rb.verdict.why, rb.verdict.judges,
                                                                                  rb.verdict.scores)
             assert [(e.kind, e.monitor) for e in ra.events] == [(e.kind, e.monitor) for e in rb.events]
+
+
+def test_gate_resamples_of_one_step_are_generated_together():
+    calls = []
+
+    def gen(prompts, seeds):
+        calls.append((len(prompts), len(set(seeds))))
+        return [(gen_of("aaaa"), "aaaa") for _ in prompts]
+
+    env = make(sc=mt(turns=2), base_thr=1e9, judge=Judge(gate=PassGate(n=4, m=3, generate=gen)))
+    verdicts = [[r.verdict for r in tr.turns] for tr in run(env, env.sample(3))]
+    gated = [sum(v[t] is not None and v[t].gate is not None for v in verdicts) for t in (0, 1)]
+    assert gated[0] > 1 and calls == [(4 * n, 4 * n) for n in gated if n]
 
 
 def test_per_batch_standing_monitor_is_run_scoped():

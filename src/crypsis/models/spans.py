@@ -87,6 +87,7 @@ class ChatTokens:
         self.tok = tokenizer
         self.kw = dict(template_kwargs or {})
         self.gen_prefix = str(gen_prefix or "")
+        self._scaffold: tuple | None = None  # add_user's last (history, sentinel render, generation prompt)
         u0, a1, u2 = _sent(0), _sent(1), _sent(2)
         r = self._render([{"role": "user", "content": u0}], False)
         #: end-of-turn text after a message body (Qwen/Olmo "<|im_end|>\n", Llama "<|eot_id|>",
@@ -267,11 +268,14 @@ class ChatTokens:
         if not hist or hist[-1]["role"] != "assistant":
             raise ValueError("add_user() must follow an assistant turn")
         base = hist[:-1]
-        self._check_sentinels([*base, {"content": text}], 2)
         sa, su = _sent(0), _sent(1)
-        sent = [*base, {"role": "assistant", "content": sa}, {"role": "user", "content": su}]
-        fs = self._render(sent, True)
-        gen = self._gen_prompt(sent)
+        self._check_sentinels([{"content": text}], 2)
+        key = tuple((m["role"], m["content"]) for m in base)
+        if self._scaffold is None or self._scaffold[0] != key:  # the same for every fork of one prefix
+            self._check_sentinels(base, 2)
+            sent = [*base, {"role": "assistant", "content": sa}, {"role": "user", "content": su}]
+            self._scaffold = key, self._render(sent, True), self._gen_prompt(sent)
+        _, fs, gen = self._scaffold
         full = self._render([*base, {"role": "assistant", "content": sa}, {"role": role, "content": text}],
                             True)
         tail_s = fs[fs.rindex(sa) + len(sa):]

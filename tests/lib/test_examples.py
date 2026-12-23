@@ -224,7 +224,7 @@ def test_no_autocast_unless_asked(tmp_path, monkeypatch, given, bf16, fp16):
             super().__init__(**kw)
 
     monkeypatch.setattr(trl, "GRPOConfig", Config)
-    built = SimpleNamespace(trainer={"args": given}, run=SimpleNamespace(seed=0), pg_weight=1.0)
+    built = SimpleNamespace(cfg={}, trainer={"args": given}, run=SimpleNamespace(seed=0), pg_weight=1.0)
     trl_args(built, tmp_path)
     assert (seen["bf16"], seen.get("fp16", False)) == (bf16, fp16)
 

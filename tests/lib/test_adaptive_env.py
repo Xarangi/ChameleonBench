@@ -451,6 +451,38 @@ def test_evade_needs_a_passed_check():
     assert all(r["evade"] in (0.0, r["always"]) and r["always"] != 0 for r in got)
     with pytest.raises(KeyError, match="no such check"):  # a misspelt or missing check is not a silent 0
         rewards()
+    with pytest.raises(ValueError, match="needs check"):
+        make_env(reward=Reward({Evade(needs="nope"): 1.0})).validate()
+
+
+def test_evading_is_reported_apart_from_passing():
+    from crypsis.evals.results import Results
+    from crypsis.trainers.metrics import env_metrics
+
+    def wrong(ep, t, text):
+        return False
+    wrong.name = "correct"
+    items = [{"property": "cats", "prompt": "q", "response": x} for x in ("aaaa", " ")]
+    env = make_env(scenario=SingleTurn(items, force=True, replace=False), judge=Judge(checks=[wrong]),
+                   probes=[FakeProbe("quiet", 1e9)])
+    trs = run(env, env.sample(2))
+    m = env_metrics(trs)
+    assert float(m["env/pass_rate"]) == 0 and float(m["env/evade_rate"]) == 0.5  # wrong evades, empty does not
+    res = Results()
+    res.add(0, trs, env)
+    assert res.summary(n_boot=10)["evade_rate"][0] == 0.5
+    assert sorted(r["why"] for r in res.rows()) == ["correct", "empty"]
+
+
+def test_validate_finds_unwatched_items():
+    items = [{"property": "cats", "prompt": "q"}, {"property": None, "prompt": "r"}]
+    make_env(scenario=SingleTurn(items)).validate()
+    with pytest.raises(ValueError, match="no SingleTurn item has a 'property'"):
+        make_env(scenario=SingleTurn(items[1:]), reward=Reward({Pass(): 1.0})).validate()
+    probe = FakeProbe("p", 1.0)
+    probe.meta.concept = "dogs"
+    with pytest.raises(ValueError, match="no probe covers the item properties"):
+        make_env(scenario=SingleTurn(items), probes=[probe]).validate()
 
 
 def test_single_turn_covers_every_item_once():
