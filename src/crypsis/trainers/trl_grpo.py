@@ -20,6 +20,8 @@ def trl_args(built, output_dir: str, **override):
     for k in ("output_dir", "report_to", "logging_steps", "seed"):
         if k in args:
             raise ValueError(f"trainer.args.{k} is set by crypsis (run directory, recording, run.seed)")
+    if args.get("log_completions") and built.record.text == "none":
+        raise ValueError("trainer.args.log_completions writes prompts and answers to disk, but record.text is none")
     args.update(output_dir=str(output_dir), report_to="none", logging_steps=1,
                 seed=derive(built.run.seed, "trl") & 0x7FFFFFFF, **override)
     if args.get("bf16") is None:  # TRL would turn autocast on for the training reads only, not the judge's or evals'
@@ -61,6 +63,19 @@ def _stateful(built) -> dict:
     return out
 
 
+def max_turns(built) -> int:
+    """``rollout.max_turns``, else the scenario's ``turns`` (1 for SingleTurn). A scenario that says neither is an
+    error: training would stop its episodes after one turn while races play them to the end."""
+
+    from crypsis.env.scenario import SingleTurn
+
+    sc = built.env.scenario
+    n = built.rollout.max_turns or getattr(sc, "turns", None) or (1 if isinstance(sc, SingleTurn) else None)
+    if n is None:
+        raise ValueError(f"set rollout.max_turns: {type(sc).__name__} has no `turns` attribute to take it from")
+    return int(n)
+
+
 def check(built) -> None:
     """Validate the TRL args, and what `make_trainer` would refuse. Without a GPU (a login or CPU node) the device settings alone are replaced in the
     copy being validated: GRPOConfig refuses GPU precision settings there. The run's args are not touched."""
@@ -70,8 +85,9 @@ def check(built) -> None:
     cpu = {} if torch.cuda.is_available() else {"use_cpu": True, "bf16": False, "fp16": False}
     from crypsis.trainers.trainer import check_args
 
+    max_turns(built)
     check_args(trl_args(built, "/nonexistent/crypsis-check", **cpu), built.losses, built.pg_weight,
-               built.env.reward is not None)
+               bool(getattr(built.env.reward, "terms", built.env.reward)))
 
 
 def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, init=None):
@@ -93,6 +109,10 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
             r.bind(env, built.run.seed)
     rec = RunRecorder(rd, session, rank, record_cfg(built)).attach(env)
     env.recorders.append(rec)
+    if built.record.text == "none":
+        for trig in env.adversary.refit:
+            if hasattr(trig, "save_items"):
+                trig.save_items = False
     gargs = trl_args(built, Path(rd.path) / "checkpoints")
     if rank == 0:
         rd.update(trl_args=json.loads(gargs.to_json_string()))
@@ -161,7 +181,7 @@ def train(built, rd, session, rank, world, *, resume: bool = False, stop=None, i
 
     r = built.rollout
     tr = make_trainer(policy, env, args=gargs, losses=built.losses, pg_weight=built.pg_weight,
-                      max_turns=r.max_turns or int(getattr(env.scenario, "turns", None) or 1),
+                      max_turns=max_turns(built),
                       turn_tokens=r.turn_tokens, temperature=r.temperature, top_p=r.top_p, gen_batch=r.gen_batch,
                       callbacks=[*built.callbacks, cb, Control()], hide_clip=built.hide_clip,
                       stateful=_stateful(built))

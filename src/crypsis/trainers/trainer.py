@@ -390,6 +390,8 @@ class CrypsisMixin(CrypsisStateMixin):
             for (j, term, w, items), rd in zip(todo, reads, strict=True):
                 with torch.set_grad_enabled(bool(w) and torch.is_grad_enabled()):  # weight 0: measured only
                     ls = term.compute(batch, items, rd)
+                    if w:
+                        check_grad(term, ls)
                 cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
                 part = w * ls.sum * scale / cnt
                 if mode == "train":  # this rank's share of the step's global mean (summed over ranks at flush)
@@ -400,6 +402,16 @@ class CrypsisMixin(CrypsisStateMixin):
         if loss is None:  # no term had items in this micro-batch (e.g. only no-brief episodes): a zero step
             loss = sum(p.sum() for p in self.model.parameters() if p.requires_grad) * 0.0
         return loss
+
+
+def check_grad(term, ls) -> None:
+    """Warn when a weighted term gives no gradient although it had items: it would train nothing, silently."""
+
+    if torch.is_grad_enabled() and not ls.sum.requires_grad:
+        import warnings
+
+        warnings.warn(f"loss term {term.name!r} has a weight but its loss carries no gradient: it trains nothing (do its "
+                      "probes read the model with the adapter off?)", stacklevel=2)
 
 
 def read_terms(reader, batch, terms) -> list[dict]:

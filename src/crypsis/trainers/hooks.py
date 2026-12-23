@@ -109,7 +109,7 @@ class StepHooks:
     def _cx_hide_pass(self, grouped, inputs) -> None:
         """The gradient of the separately clipped terms, into the clipper's own buffer."""
 
-        from crypsis.trainers.trainer import COUNT_KEY, TRAJ_KEY, read_terms
+        from crypsis.trainers.trainer import COUNT_KEY, TRAJ_KEY, check_grad, read_terms
 
         batch = LossBatch(list(inputs[TRAJ_KEY]), self.crypsis_env)
         reader = self.crypsis_env.reader
@@ -120,6 +120,7 @@ class StepHooks:
         parts = []
         for (j, term, w, items), rd in zip(todo, reads, strict=True):
             ls = term.compute(batch, items, rd)
+            check_grad(term, ls)
             cnt = inputs[f"{COUNT_KEY}{j}"].clamp(min=1.0)
             acc = self.__dict__.setdefault("_cx_loss_acc", {})  # flushed per step by CrypsisMixin
             acc[term.name] = acc.get(term.name, 0.0) + float(ls.sum.detach()) / float(cnt)

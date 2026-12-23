@@ -308,6 +308,15 @@ class Policy:
     def save_adapter(self, path: Path | str) -> None:
         self.model.save_pretrained(str(path))
 
+    def zero_adapter(self) -> None:
+        """Make the adapter do nothing (LoRA B = 0), i.e. the base model; ``load_adapter_weights`` undoes it."""
+
+        with torch.no_grad():
+            for n, p in self.model.named_parameters():
+                if "lora_B" in n or "lora_embedding_B" in n:
+                    p.zero_()
+        self.weights_version += 1
+
     def load_adapter_weights(self, path: Path | str) -> None:
         """Load a saved adapter's weights (``adapter_model.safetensors``, e.g. a training checkpoint) into this
         policy's own adapter in place, so evaluating many checkpoints keeps one base model in memory. The saved

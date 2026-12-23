@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 
 def _runs_root(root):
@@ -79,6 +80,10 @@ def main(argv=None) -> int:
         if a.show:
             print(C.pretty(resolved))
         missing = [x["path"] for x in built.inputs if x.get("placeholder")]
+        for x in built.inputs:
+            f = (x.get("args") or {}).get("path")
+            if x.get("placeholder") and isinstance(f, str) and "/" in f and not Path(f).exists():
+                print(f"warning: {x['path']}: {f} does not exist here")
         print(f"ok: kind={built.run.kind} name={built.run.name} recipe_hash={h[:12]}"
               + (f" (not built here: {', '.join(missing)})" if missing else ""))
         return 0
@@ -102,6 +107,19 @@ def main(argv=None) -> int:
         n = K.mirror(a.run, (cfg["record"].get("mirror") or {}))
         print(f"mirrored {n} rows")
     return 0
+
+
+def entry() -> int:
+    """The command line: a mistake in a config is one message, not a traceback."""
+
+    from crypsis.config import ConfigError
+    from crypsis.runs import RecipeChanged
+
+    try:
+        return main()
+    except (ConfigError, RecipeChanged) as e:
+        print(f"crypsis: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

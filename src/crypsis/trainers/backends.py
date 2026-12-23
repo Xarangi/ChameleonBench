@@ -14,7 +14,10 @@ Env, the loss terms, the run directory and the recorders are crypsis'):
 scenario and the objective, not by the trainer class (docs/crypsis-usage.md §2b): fixed text or sampled turns,
 read losses, policy gradient, preference pairs, or any mix. Another trainer (e.g. verl, for models that need its
 sharded rollouts) is a module of your own named by import path, ``trainer.backend: mylab.verl_backend``; it drives
-episodes through ``env.reset`` / ``env.step`` as `crypsis.trainers.trainer.make_rollout_func` does.
+episodes through ``env.reset`` / ``env.step`` as `crypsis.trainers.trainer.make_rollout_func` does. What a backend
+usually needs: `crypsis.stages.races.bind_env` and ``run_races``, `crypsis.runs.RunRecorder` (turns, probes),
+`crypsis.trainers.trainer.read_terms` (the loss terms' reads) and `crypsis.runs.RunCallback` or its own rows in
+``metrics.jsonl`` plus ``rd.update(last_step=...)``. tests/lib/own_parts.py has a small one.
 """
 
 from __future__ import annotations
@@ -26,8 +29,6 @@ BACKENDS = {"trl.grpo": "crypsis.trainers.trl_grpo"}
 
 
 def get_backend(name: str) -> ModuleType:
-    if name not in BACKENDS and "." not in name:
-        raise ValueError(f"trainer.backend {name!r}: not one of {sorted(BACKENDS)} nor an importable module")
     try:
         mod = importlib.import_module(BACKENDS.get(name, name))
     except ImportError as e:

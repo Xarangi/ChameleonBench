@@ -18,8 +18,9 @@ from crypsis.config.build import (
     is_reproducible,
     make,
     recipe_hash,
+    user_modules,
 )
 from crypsis.config.loader import PRESETS, ConfigError, load, pretty
 
 __all__ = ["ALIASES", "PRESETS", "Built", "ConfigError", "DumpError", "Placeholder", "build", "check", "dump",
-           "factory", "is_reproducible", "load", "make", "pretty", "recipe_hash", "resolve"]
+           "factory", "is_reproducible", "load", "make", "pretty", "recipe_hash", "resolve", "user_modules"]

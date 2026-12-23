@@ -598,6 +598,10 @@ def _training(b: _Builder, out: Built) -> None:
         if not isinstance(spec, dict) or "term" not in spec or set(spec) - {"term", "weight"}:
             raise ConfigError(f"{p}: expected {{weight, term}}")
         out.loss_table[name] = (b.node(spec["term"], f"{p}.term"), b.node(spec.get("weight", 1.0), f"{p}.weight", float))
+    names = [t.name for t, _ in out.loss_table.values() if hasattr(t, "name")]
+    for key, (t, _) in out.loss_table.items():  # two terms of one class: each is logged under its config key
+        if names.count(getattr(t, "name", None)) > 1 and "name" not in (o["losses"][key]["term"] or {}):
+            t.name = key
     out.callbacks = b.node(o.get("callbacks") or [], "objective.callbacks", list)
     out.hide_clip = b.node(o.get("hide_clip"), "objective.hide_clip")
     out.pg_weight = b.node(o.get("pg_weight", 1.0), "objective.pg_weight", float)
@@ -866,6 +870,40 @@ def is_reproducible(resolved: Any) -> bool:
     if isinstance(resolved, list):
         return all(is_reproducible(v) for v in resolved)
     return True
+
+
+def user_modules(resolved: Any) -> dict[str, Path]:
+    """{module: source file} of the code outside crypsis that a resolved config names (``type:``, ``ref:``, probe kinds,
+    ``trainer.backend``): `git` provenance does not cover it when it lives elsewhere."""
+
+    from crypsis.config.aliases import ALIASES, resolve
+
+    names: set[str] = set()
+
+    def visit(x, key=None):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                visit(v, k)
+        elif isinstance(x, list | tuple):
+            for v in x:
+                visit(v, key)
+        elif isinstance(x, str) and key in ("type", "ref", "kind", "kinds", "backend") and x not in ALIASES:
+            names.add(x.split("@")[0])
+
+    visit(resolved)
+    out: dict[str, Path] = {}
+    for n in sorted(names):
+        mod = sys.modules.get(n)  # a backend is a module; everything else an object of one
+        if mod is None and ("." in n or ":" in n):
+            try:
+                obj = resolve(n)
+            except LookupError:
+                continue
+            mod = sys.modules.get(getattr(obj, "__module__", None) or "") if not isinstance(obj, types.ModuleType) else obj
+        f = getattr(mod, "__file__", None)
+        if f and mod.__name__.split(".")[0] != "crypsis" and "site-packages" not in f and f.endswith(".py"):
+            out[mod.__name__] = Path(f)
+    return out
 
 
 def recipe_hash(resolved: dict, input_hashes: Mapping[str, str] | typing.Iterable[str] = ()) -> str:

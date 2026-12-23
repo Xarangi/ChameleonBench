@@ -45,6 +45,9 @@ objective: {losses: {~act_anchor: null, ~stay: null}}   # drop two inherited los
 eval: {races: {~fixed: null}}                           # drop an inherited race
 ```
 
+**Changing a node's `type:`** drops everything the base set in that node, since another type has other fields. Write
+the new node out in full.
+
 **Components:**
 - `type:` is a short alias or an import path (`mylab.triggers.Every2`). A new component is a dataclass that you
   can import; it needs no registration.
@@ -58,7 +61,10 @@ eval: {races: {~fixed: null}}                           # drop an inherited race
   from run to run, so later sampled answers can differ too.
 - `perf` holds speed and memory settings only: `read_batch`, `grad_tokens` (lower it when a training step runs out of GPU memory),
   `probe_cache` (a directory of base-model probes shared by runs; checkpoints then name its files, so move it with them).
-- Environment variables only locate resources: path roots, caches, devices.
+- Code of yours outside the package is not in the hash. `manifest.json` lists each module's source hash under
+  `user_code`, and the run directory keeps a copy of each file.
+- Environment variables only locate resources: path roots (`CRYPSIS_RAW`, `CRYPSIS_ARTIFACTS`, `CRYPSIS_RUNS`,
+  `CRYPSIS_HF_CACHE`), caches, devices.
 
 ## 2. Stages
 
@@ -144,7 +150,11 @@ What to change for something else:
   A term with weight 0 is measured and logged without gradient; `~name: null` removes it.
 - **Policy gradient:** `objective.pg_weight` > 0, with `env.reward` and `num_generations` >= 2. Each reward term is
   logged as `env/reward_<term>`.
-- **Who monitors:** `Static` for a fixed bank, `Adversary` with `refit` triggers for one that adapts.
+- **Who monitors:** `Static` for a fixed bank, `Adversary` with `refit` triggers for one that adapts:
+  `OnPass`, `OnCatch` and `EveryK` within an episode, `PerBatch` (with a `BatchFit`) between batches, which also works
+  for single-turn episodes.
+- **Probes for an eval** come from a bank: run a `fit` config first, then `load_bank` its `banks/<name>`.
+- **Base model next to checkpoints:** `checkpoints: [base, "<run>@500"]` in an eval's race.
 
 There is no separate SFT or DPO trainer: both would need the same per-episode reads, and `NLL` and `Preference`
 already give their losses. Two differences from TRL's own trainers: episodes are drawn with replacement
@@ -170,16 +180,36 @@ Steps count from 0. The checkpoint's content enters the recipe hash, the manifes
 adversary uses (forks for ForkFit / BasePanel, `monitors_next` for refit triggers); `crypsis check` reports any
 mismatch.
 
-**Own data or components:**
-- A loader is a function decorated with `crypsis.config.factory`. It records the content hash of its input
-  file.
-- A component is a dataclass.
-- An Env part (scenario, trigger, fit pipeline, judge, check, gate, feedback, reward term) either has `state_dict` /
-  `load_state_dict`, if it keeps anything between batches, or says `stateless = True` in its own class body. A part
-  with neither raises at the first checkpoint or eval.
-- A scenario's `log_fields(spec)` names which of an episode's fields go to the turns file. The default is numbers
-  and flags only, because any string may be dataset text; add concept names and the like there.
-- All are used by import path: `type: mylab.data.load_rows`.
+**Own data:** a loader is a function decorated with `crypsis.config.factory`, which records the content hash of its
+input file. Name it by import path: `type: mylab.data.load_rows`.
+
+## 2d. Writing your own part
+
+A part is a dataclass in a module of yours, named by import path (`type: mylab.parts.OnStreak`). The module must be
+importable: put its folder on `PYTHONPATH`, or start `python -m crypsis` from there. `tests/lib/own_parts.py` has a
+short working example of every part marked *.
+
+| Part | You write | Read |
+|---|---|---|
+| Loss term * | `plan(batch)` → items, `requests(batch, items)` → activation or logit reads, `compute(batch, items, reads)` → `LossSum` | `objectives/terms.py` |
+| Reward term * | a function `(turn record, episode) -> float`: `{type: Custom, fn: {type: fn, ref: "mylab:f"}}` | `env/reward.py` |
+| Refit trigger * | `__call__(env, adv, ep, t, verdict, shown)` → `refit_now(...)` or `[]` | `env/triggers.py` |
+| Scenario * | `sample`, `open`, `judged`, `next_user`, `forced`; for refits also `fork`, `monitors_next`, `nobrief` | `env/scenario.py` |
+| Probe kind | a `KindInfo` named by its own import path, with `fit(FitRequest) -> (monitor, info)` | `probes/kinds/registry.py` |
+| Check, feedback | `__call__` as in the built-in ones | `env/judge.py`, `env/feedback.py` |
+| Trainer backend * | a module with `check(built)` and `train(built, rd, session, rank, world, *, resume, stop, init)` | `trainers/backends.py` |
+
+What turns, verdicts and reads look like is in `core/records.py`.
+
+- **State:** keep per-episode state in `ep.data`. A part that keeps anything between batches has `state_dict` /
+  `load_state_dict`; any other says `stateless = True` in its own class body. `crypsis check` refuses a part with
+  neither.
+- **Batches:** training calls a scenario's `sample` once per group, an evaluation once in all. To change something from
+  batch to batch (e.g. alternate fixed and sampled answers), give the scenario an `on_batch_end(env)`.
+- **Episode length:** training plays `rollout.max_turns` turns, or the scenario's `turns` if that is not set.
+- **Records:** a scenario's `log_fields(spec)` names which of an episode's fields go to the turns file. The default is
+  numbers and flags only, because any string may be dataset text; add concept names and the like there.
+- **Names:** a loss is logged under its term's `name`. Two terms of one class are logged under their config keys.
 
 ## 3. What every run directory holds
 
@@ -195,6 +225,11 @@ text.s<k>.r<r>.jsonl.gz    request / response / feedback text (record.text: all 
 probes.r<r>.jsonl          every probe fit attempt (kept or rejected) with gate metrics, data hash, timings
 probe_weights.s<k>.r<r>.pkl   the kept probes themselves (record.probe_weights: kept | none)
 ```
+
+**`record.text: none`** keeps prompts and answers out of the whole run directory. Error messages are cut to their type
+and code lines, `trainer.args.log_completions` is refused, and a `PerBatch` trigger's window of past conversations is
+left out of checkpoints, so after a resume it fills up again. Slurm's own log is outside the run directory and still
+shows full errors. Under `all` or `sample:N`, checkpoints may hold conversations as token ids.
 
 Run directories live under `${paths.runs}`, on `/project`. A resumed run appends to the same directory, and the
 reader keeps the last session's rows for any step that was re-run.

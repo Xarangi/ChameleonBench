@@ -137,6 +137,10 @@ def problems(env) -> list[str]:
         f = getattr(part, "validate", None)
         if callable(f):
             out.extend(f"{where} ({type(part).__name__}): {p}" for p in f(env) or ())
+    try:
+        env.state_dict()
+    except TypeError as e:  # a part that says neither how to save its state nor that it has none
+        out.append(str(e))
     names = [c.name for c in checks]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:

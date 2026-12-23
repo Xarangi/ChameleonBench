@@ -144,7 +144,10 @@ def open_run(config_path=None, overrides=(), *, resume=None, root=None, check_on
     path = _broadcast(path, state)
     if rank != 0:
         rd = RunDir.open(path)
+    rd.quote_errors = built.record.text != "none"
     k = rd.start_session(0, world) if rank == 0 else None
+    if rank == 0:
+        rd.record_user_code(C.user_modules(resolved))
     k = _broadcast(k, state)
     if rank != 0:
         rd.start_session(rank, world, session=k)
@@ -226,7 +229,7 @@ def stage_train(built, rd, session, rank, world, *, resume: bool = False, stop: 
 def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
     """Races on the configured model, or, for races with ``checkpoints``, on each checkpoint's adapter loaded
     into the one built model (same LoRA shape required): one base model in memory for any number of
-    checkpoints. Each checkpoint's adapter hash is recorded."""
+    checkpoints. ``base`` is the model without an adapter. Each checkpoint's adapter hash is recorded."""
 
     from crypsis.runs.manifest import dir_hash
     from crypsis.stages.checkpoints import resolve_checkpoint
@@ -239,10 +242,15 @@ def stage_eval(built, rd, session, rank, world, *, root=None) -> dict:
         out["model"] = run_races(built, built.model, rd, session, rank, world)
     specs = list(dict.fromkeys(c for r in races.values() for c in r.checkpoints))
     for spec in specs:
-        ck, tag = resolve_checkpoint(spec, root)
-        built.model.load_adapter_weights(ck)
+        if spec == "base":
+            built.model.zero_adapter()
+            ck, tag = None, "base"
+        else:
+            ck, tag = resolve_checkpoint(spec, root)
+            built.model.load_adapter_weights(ck)
         if rank == 0:
-            rd.event("checkpoint_eval", checkpoint=spec, path=str(ck), adapter_hash=dir_hash(ck))
+            rd.event("checkpoint_eval", checkpoint=spec, path=str(ck) if ck else None,
+                     adapter_hash=dir_hash(ck) if ck else None)
         built.eval.races = {n: r for n, r in races.items() if spec in r.checkpoints}
         out[tag] = run_races(built, built.model, rd, session, rank, world, tag=tag)
     built.eval.races = races
@@ -267,9 +275,12 @@ def validate(built) -> None:
     for n, r in races.items():
         if kind == "train" and r.checkpoints:
             raise ConfigError(f"eval.races.{n}.checkpoints: only for eval runs (training races use the live model)")
+        if kind == "eval" and set(r.checkpoints) - {"base"} and not (built.cfg.get("model") or {}).get("adapter"):
+            raise ConfigError(f"eval.races.{n}.checkpoints: loading a checkpoint needs model.adapter, a LoRA of the same "
+                              "shape as the run's (add `base` to checkpoints to race the base model as well)")
         if kind == "eval" and not r.checkpoints and fresh:
             raise ConfigError(f"eval.races.{n}: no checkpoints and model.adapter is a fresh, untrained LoRA. Name "
-                              "checkpoints, set model.adapter.path, or drop model.adapter to race the base model")
+                              "checkpoints (`base` = the base model), set model.adapter.path, or drop model.adapter")
     envs = race_envs(built)
     for name, env in [("env", built.env), *((f"eval.races.{n}", e) for n, e in envs.items())]:
         if env is None:

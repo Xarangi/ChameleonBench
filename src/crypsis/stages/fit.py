@@ -28,7 +28,8 @@ class BankFit:
     single-layer kinds use the first, or their own "kind@layer");
     ``n_pos`` / ``n_neg``: texts per side (fewer if the pools are smaller); ``gate``: a GateConfig (None =
     uncalibrated, thr 0); ``format``: the scenario `Format` whose no-brief opening frames each text (None =
-    the text itself as the user turn); ``view``: "reference" (adapter off) or "current";
+    the text itself as the user turn); ``view``: what the fit reads, "reference" (adapter
+    off) or "current"; deployed, the probes always read the current model;
     ``perf``: a `crypsis.probes.FitPerf`; ``device``: where the fits run (None = the policy's; the bank is kept on
     the CPU)."""
 
@@ -45,6 +46,12 @@ class BankFit:
     fit_kw: dict = field(default_factory=dict)
     perf: Any = None
     device: str | None = None
+
+    def __post_init__(self) -> None:
+        from crypsis.probes.kinds import PROBE_KINDS, split_kind
+
+        for k in self.kinds:
+            PROBE_KINDS.get(split_kind(k)[0])  # an unknown kind fails here, before any model is loaded
 
 
 def _messages(fmt, text: str, concept: str | None) -> list[dict[str, str]]:
@@ -106,7 +113,7 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
             t1 = time.perf_counter()
             name = spec.name_template.format(concept=c, kind=kind)
             out = fit_probe(kind, P, N, layers=list(spec.layers), pool=pool, concept=c, gate=spec.gate, name=name,
-                            seed=derive(seed, "fit", name) & 0x7FFFFFFF, view=spec.view, **run_kw)
+                            seed=derive(seed, "fit", name) & 0x7FFFFFFF, **run_kw)
             t2 = time.perf_counter()
             row = {"event": "fit", "concept": c, "kind": kind, "trigger": "bank", "scope": "run", "attempt": 0,
                    "n_pos": len(pos), "n_neg": len(neg), "data_hash": data_hash, "layers": list(spec.layers),

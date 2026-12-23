@@ -127,6 +127,7 @@ class PerBatch:
     window: int = 3
     every: int = 1
     keep_last: int = 0
+    save_items = True  # False (record.text: none): checkpoints leave out the window, which holds whole conversations
     _items: deque = field(default_factory=deque, repr=False)
     _batch: list = field(default_factory=list, repr=False)
     _n: int = 0  # probes named so far
@@ -222,8 +223,8 @@ class PerBatch:
             adv.log(env, AdversaryEvent("retire", n, {"scope": "run", "trigger": "batch"}))
 
     def state_dict(self) -> dict:
-        return {"n": self._n, "ends": self._ends, "mine": list(self._mine), "items": [list(b) for b in self._items],
-                "batch": list(self._batch), "fit": part_state(self.fit, "PerBatch.fit")}
+        return {"n": self._n, "ends": self._ends, "mine": list(self._mine), "items": [list(b) for b in self._items] if self.save_items else [],
+                "batch": list(self._batch) if self.save_items else [], "fit": part_state(self.fit, "PerBatch.fit")}
 
     def load_state_dict(self, st: dict) -> None:
         self._n, self._ends = int(st["n"]), int(st.get("ends", 0))

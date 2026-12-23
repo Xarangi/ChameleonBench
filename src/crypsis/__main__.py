@@ -1,3 +1,3 @@
-from crypsis.cli import main
+from crypsis.cli import entry
 
-raise SystemExit(main())
+raise SystemExit(entry())

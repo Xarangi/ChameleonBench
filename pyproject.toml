@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-crypsis = "crypsis.cli:main"
+crypsis = "crypsis.cli:entry"
 
 [project.optional-dependencies]
 ml = [

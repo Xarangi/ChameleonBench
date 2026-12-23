@@ -6,6 +6,7 @@ atomic rewrite.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import traceback
@@ -85,6 +86,7 @@ class RunDir:
         self.path = Path(path)
         self.session: int | None = None
         self.rank = 0
+        self.quote_errors = True  # False (record.text: none): an exception's message is not written
         self._t0: float | None = None
 
     # ------------------------------------------------------------------ paths
@@ -251,19 +253,38 @@ class RunDir:
                    slurm=p["slurm"], hardware=p["hardware"], software=p["software"], argv=p["argv"], pid=p["pid"])
         return k
 
+    def record_user_code(self, modules: dict[str, Path]) -> None:
+        """Keep the components written outside crypsis: their source hashes in the manifest (and an event when they
+        changed since the last session) and a copy of each file, ``user_code.s<k>.<module>.py``."""
+
+        new = {m: hashlib.sha256(Path(f).read_bytes()).hexdigest()[:16] for m, f in modules.items()}
+        old = self.manifest.get("user_code") or {}
+        if new == old:
+            return
+        for m, f in modules.items():
+            if old.get(m) != new[m]:
+                write_text_atomic(self.path / f"user_code.s{self.session}.{m}.py", Path(f).read_text())
+        self.update(user_code=new)
+        if old:
+            self.event("user_code_changed", old=old, new=new)
+
     def end_session(self, status: str = "done", exc: BaseException | None = None, **data: Any) -> None:
         """Record the end of a launch (``done`` / ``failed`` / ``preempted``); with ``exc`` the traceback. Another
         process's traceback goes to its own file, ``fail.s<k>.r<rank>.txt``: rank 0 often only sees that it is gone."""
 
+        tb = err = None
+        if exc is not None and self.quote_errors:
+            err, tb = repr(exc), "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        elif exc is not None:  # record.text: none. A message may quote an answer: the type and the code lines only
+            err = type(exc).__name__
+            tb = "".join(traceback.format_tb(exc.__traceback__)) + f"{err}: (message left out: record.text is none)\n"
         if self.rank != 0:
             if exc is not None and status == "failed":
-                write_text_atomic(self.path / f"fail.s{self.session}.r{self.rank}.txt",
-                                  "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+                write_text_atomic(self.path / f"fail.s{self.session}.r{self.rank}.txt", tb)
             return
         if exc is not None and status == "done":
             status = "failed"
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)) if exc is not None else None
         m = self.set_status(status)
         self.event("session_end" if exc is None else "session_fail", status=status, last_step=m.get("last_step"),
                    last_checkpoint=m.get("last_checkpoint"), seconds=round(time.time() - (self._t0 or time.time()), 1),
-                   error=repr(exc) if exc is not None else None, traceback=tb, **data)
+                   error=err, traceback=tb, **data)

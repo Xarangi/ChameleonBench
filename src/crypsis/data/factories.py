@@ -176,6 +176,15 @@ def load_bank(path: str, layers: str | Sequence[int] | None = None, expect_hash:
         if layers is not None:
             raise ValueError(f"{path}: `layers` only applies to a directory of bank_L<k>.npz files")
         bank = ProbeBank.load(path)
+        off = [p for p in bank.probes() if tuple(p.meta.views) == ("reference",)]
+        if off:  # saved by a BankFit before 2026-12-22: such a probe would never see what training changes
+            import warnings
+            from dataclasses import replace
+
+            warnings.warn(f"{path}: {len(off)} probes were saved to read the model without its adapter; they are "
+                          "loaded to read the current model", stacklevel=2)
+            for p in off:
+                p.meta = replace(p.meta, views=("current",))
         if held_out is not None:
             bank.entries = [e for e in bank.entries if bool(e.held_out) == held_out]
             if not bank.entries:
