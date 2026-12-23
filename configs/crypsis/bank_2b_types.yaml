@@ -1,0 +1,19 @@
+# Probes of three types for the maths concept on untrained Qwen3.5-2B (trained against), and two more types that are kept
+# for testing. Same texts as bank_2b.yaml.
+base: bank_2b.yaml
+run: {name: bank-2b-types}
+probes:
+  base:
+    concepts: [mathematical reasoning]
+    layers: [16]
+    kinds: [linear, maxpool, attnpool]
+  heldout:
+    type: BankFit
+    pools: ${data.pools}
+    negatives: ${data.negatives}
+    concepts: [mathematical reasoning]
+    kinds: [rlobf_attn, linear@12]
+    layers: [12, 16]
+    name_template: "heldout_{concept}_{kind}"
+    gate: {type: GateConfig, min_auroc: 0.95, min_tpr_np: 0.0, min_tpr_ic: 0.0}
+    format: {type: Format, layout: tagged, feedback: verdict, inputs: "${data.inputs}"}

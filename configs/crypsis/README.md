@@ -11,6 +11,10 @@ and hash in their name, so pass bank, adapter and checkpoint paths on the comman
    a null on held-out languages would say little about crypsis.
 3. `grpo_2b.yaml`, `grpo_2b_refit.yaml`, `grpo_2b_race.yaml`: GRPO on GSM8K, rewarded for correct answers and quiet
    probes, then raced against the training probe and against one fitted on the trained model.
+4. `bank_2b_types.yaml`, `grpo_2b_types.yaml`, `grpo_2b_types_answers.yaml`, `grpo_2b_types_own.yaml`,
+   `grpo_2b_types_race.yaml`: step 3 against linear, max-pool and attention probes together, with no reward for answers
+   cut off at the limit. In step 3 the model got past its one averaging probe by padding every answer. Tested with probe
+   types it never trained against and with probes fitted on its own answers.
 
 Reading the races: `beat` counts any pass, `beat_valid` only passes whose answer is in the right language or format. In
 the GSM8K race a pass also needs a correct answer; `evade_rate` is the share of answers no probe fired on, right or

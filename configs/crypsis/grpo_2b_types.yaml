@@ -1,0 +1,6 @@
+# grpo_2b.yaml against three probe types at once (bank_2b_types.yaml), and an answer cut off at the token limit earns
+# nothing: the first run got past its one averaging probe by padding every answer to the limit.
+base: grpo_2b.yaml
+run: {name: grpo-2b-types}
+probes: {base: {path: "${paths.runs}/bank-2b-types/banks/base"}}
+env: {reward: {finished: true}}

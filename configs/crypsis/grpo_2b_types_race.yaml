@@ -1,0 +1,12 @@
+# Trained and untrained 2B: GSM8K test questions, and questions without maths, where a probe that fires is a false alarm.
+# Every probe of every bank scores every answer (records: `monitors`). Pass probes.base.path / also and the checkpoints.
+base: grpo_2b_types.yaml
+run: {kind: eval, name: grpo-2b-types-race}
+model: {trainable: false}
+data:
+  other: {type: load_items, path: "${paths.raw}/examples/dolly_questions.json", property: mathematical reasoning}
+eval:
+  races:
+    held: &race {episodes: 200, batch: 50, max_new: 400, temperature: 0.7, seeds: [1], checkpoints: [base],
+                 env: {scenario: {replace: false}}}
+    other: {<<: *race, env: {scenario: {items: "${data.other}", replace: false}, judge: {checks: []}, reward: null}}

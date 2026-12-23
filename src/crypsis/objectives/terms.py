@@ -42,6 +42,7 @@ from crypsis.core.records import (
 )
 from crypsis.env.adversary import covers
 from crypsis.models.reader import topk_kl
+from crypsis.probes.spans import probe_span
 
 
 @dataclass
@@ -154,8 +155,9 @@ class _ProbeTerm(LossTerm):
         out = []
         for it in items:
             tr = batch.trajs[it.traj]
-            ids, span = _ids_upto(tr.conv, it.turn), _span(tr.conv, it.turn)
-            for view, hid in self._probe(batch, it.monitor).needs():
+            ids, p = _ids_upto(tr.conv, it.turn), self._probe(batch, it.monitor)
+            span = probe_span(p, batch.env, ids, _span(tr.conv, it.turn))
+            for view, hid in p.needs():
                 out.append(ReadRequest(ids, span, hid, view, key=(self.name, "cur", it, view, hid)))
                 if self.ref_needed:
                     out.append(ReadRequest(ids, span, hid, "reference", key=(self.name, "ref", it, view, hid)))

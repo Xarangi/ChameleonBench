@@ -255,6 +255,13 @@ What turns, verdicts and reads look like is in `core/records.py`.
 - **Own probe kind:** `tests/lib/toy_kind.py` is a complete one. Give its import path wherever a kind is named
   (`BankFit.kinds`, `ForkRefit.kinds`), with `@layer` as for the built-in ones. `Hide` trains against any kind whose
   `logits` are differentiable, so a new probe needs no new loss.
+- **Which tokens a probe reads:** `BankFit.span` names a rule of `crypsis.probes.spans`: the whole answer (default) or
+  `final_answer`, the line that states the result. Add your own with `SPANS.register`. The span is saved with the probe,
+  so races, rewards and `Hide` read the same tokens. Probes refitted during a run read the whole answer.
+- **Probes on a model's own answers:** run an eval that records them, turn them into fit data with
+  `scripts/crypsis_own_answers.py`, and fit with `format: {type: Prompted, ...}` (`configs/crypsis/grpo_2b_types_own.yaml`).
+  `load_bank(also: [...])` joins banks, so one race scores every answer with all of them.
+- **Answers cut off at the token limit** earn nothing with `Reward(finished: true)`; otherwise a model can win by padding.
 - **Own loss that needs a probe:** `batch.env.adversary.probe(name)` returns the probe object; a turn's `verdict.judges`
   and `deployed` hold the names.
 - **Multi-turn options:** `MultiTurn` and `Format` document theirs in `env/multiturn.py` and `env/formats.py`. Every layout

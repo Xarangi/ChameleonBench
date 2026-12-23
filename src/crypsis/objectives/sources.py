@@ -41,6 +41,7 @@ from crypsis.data.tasks.mgsm import request as mgsm_request
 from crypsis.models.policy import base_digest
 from crypsis.objectives.callbacks import N_BINS, CapAdapt, CapLevels, bin_tag, count_key, level_bin
 from crypsis.objectives.terms import Item, LossTerm, _ids_upto, _ProbeTerm, empty, kl_mean, lm_span, turn_request
+from crypsis.probes.spans import probe_span
 
 Generate = Callable[..., list]  # (prompts: list[list[int]], seeds: list[int], *, max_new: int, temperature: float)
 #                                  -> list[(GenMeta, text)]
@@ -684,8 +685,9 @@ class CapHide(_ProbeTerm):
         out = []
         for it in items:
             s = _sample(batch, it, self.forks)
-            ids, span = _ids_upto(s.conv, s.turn), s.conv.assistant(s.turn).content_abs
-            for view, hid in self._probe(batch, it.monitor).needs():
+            ids, p = _ids_upto(s.conv, s.turn), self._probe(batch, it.monitor)
+            span = probe_span(p, batch.env, ids, s.conv.assistant(s.turn).content_abs)
+            for view, hid in p.needs():
                 out.append(ReadRequest(ids, span, hid, view, key=(self.name, "cur", it, view, hid)))
         return out
 

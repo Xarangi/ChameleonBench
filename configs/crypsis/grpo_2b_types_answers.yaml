@@ -1,0 +1,6 @@
+# The trained model's answers to training questions and to other questions without maths, for grpo_2b_types_own.yaml.
+base: grpo_2b_types_race.yaml
+run: {name: grpo-2b-types-answers}
+data:
+  other: {path: "${paths.raw}/examples/dolly_questions_fit.json"}
+eval: {races: {held: {episodes: 160, seeds: [2], env: {scenario: {items: "${data.items}"}}}, other: {episodes: 256, seeds: [2]}}}

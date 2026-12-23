@@ -122,3 +122,35 @@ def test_unknown_kind_and_missing_bank(site, bank, tmp_path, capsys):  # noqa: F
         main(["check", str(tiny(site, "fit_bank", tmp_path)), "probes.base.kinds=[nosuchkind]"])
     main(["check", str(supervised(site, tmp_path, tmp_path / "no" / "bank"))])
     assert "does not exist here" in capsys.readouterr().out
+
+
+def test_probes_on_recorded_answers_and_on_the_result_line(site, bank, tmp_path):  # noqa: F811
+    """An eval's answers -> scripts/crypsis_own_answers.py -> a fit on them -> several banks joined, trained against."""
+
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from crypsis.data.factories import load_bank
+
+    race = {"held": {"episodes": 8, "seeds": [0], "batch": 4, "max_new": 6, "checkpoints": ["base"]}}
+    ev = go(site, tiny(site, "eval_checkpoints", tmp_path, bank=bank, eval={"races": race}))
+    (d, *_) = sorted((ev / "evals").glob("*@base"))
+    script = Path(__file__).parents[2] / "scripts/crypsis_own_answers.py"
+    out = tmp_path / "own"
+    subprocess.run([sys.executable, str(script), str(out), "--concept", MATH, "--pos", str(d), "--neg", str(d)],
+                   check=True)
+    node = {"kinds": ["linear"], "layers": [1], "gate": None, "view": "current", "span": "final_answer",
+            "name_template": "own_{concept}_{kind}", "format": {"type": "Prompted", "prompts": "${data.prompts}"}}
+    fit = go(site, tiny(site, "fit_bank", tmp_path, probes={"base": node}, data={
+        "pools": {"path": str(out / "pools.json")}, "negatives": {"path": str(out / "negatives.json")},
+        "prompts": {"type": "load_requests", "path": str(out / "prompts.json")}}))
+    own = fit / "banks/base"
+    (p,) = load_bank(str(own)).probes()
+    assert p.meta.span == "final_answer"
+    both = load_bank(str(bank), also=[str(own)])
+    assert len(both) == len(load_bank(str(bank))) + 1
+    with pytest.raises(ValueError, match="already in the bank"):
+        load_bank(str(bank), also=[str(bank)])
+    r = open_run(go(site, supervised(site, tmp_path, bank), f"+probes.base.also=[{own}]"))
+    assert any(p.meta.name in json.dumps(t.get("monitors")) for t in r.turns())

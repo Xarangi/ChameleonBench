@@ -19,6 +19,7 @@ from typing import Any
 
 from crypsis.core.records import Hidden, ReadRequest
 from crypsis.core.rng import derive
+from crypsis.probes.spans import SPANS, WHOLE, read_span
 
 
 @dataclass
@@ -33,8 +34,9 @@ class BankFit:
     ``concepts``: fit probes for these only (None = every concept of ``pools``; the others still give negatives);
     ``brief``: a system message put before every text, positives and negatives alike, with ``{concept}`` = the probe's
     concept (`SingleTurn.brief_template`): fit a trained model as it is raced, since it may hide only when briefed;
-    ``perf``: a `crypsis.probes.FitPerf`; ``device``: where the fits run (None = the policy's; the bank is kept on
-    the CPU)."""
+    ``span``: the tokens of each text the probe reads, a rule of `crypsis.probes.spans` ("final_answer": only the line
+    that states the result); ``perf``: a `crypsis.probes.FitPerf`; ``device``: where the fits run
+    (None = the policy's; the bank is kept on the CPU)."""
 
     pools: Mapping[str, Sequence[str]]
     kinds: tuple[str, ...] = ("linear",)
@@ -47,6 +49,7 @@ class BankFit:
     view: str = "reference"
     concepts: Sequence[str] | None = None
     brief: str | None = None
+    span: str = WHOLE
     name_template: str = "base_{concept}_{kind}"
     fit_kw: dict = field(default_factory=dict)
     perf: Any = None
@@ -57,6 +60,7 @@ class BankFit:
 
         for k in self.kinds:
             PROBE_KINDS.get(split_kind(k)[0])  # an unknown kind fails here, before any model is loaded
+        SPANS.get(self.span)
         if self.brief is not None and "{concept}" not in self.brief:
             raise ValueError("BankFit.brief: the message must name the concept with {concept}")
 
@@ -76,11 +80,11 @@ def _convs(chat, fmt, texts: Sequence[str], concept: str | None, system: str | N
     return out
 
 
-def _read(reader, convs, layers: Sequence[int], pool: str, view: str):
+def _read(reader, convs, layers: Sequence[int], pool: str, view: str, spans):
     if not convs:
         return {L: ([] if pool == "tokens" else None) for L in layers}
     what = Hidden(tuple(layers), pool)
-    reqs = [ReadRequest(tuple(c.ids), c.segments[-1].content_abs, what, view, key=i) for i, c in enumerate(convs)]
+    reqs = [ReadRequest(tuple(c.ids), s, what, view, key=i) for i, (c, s) in enumerate(zip(convs, spans, strict=True))]
     res = reader.read(reqs, grad=False)
     import torch
 
@@ -114,17 +118,19 @@ def fit_bank(policy, chat, reader, spec: BankFit, *, seed: int = 0):
         data_hash = hashlib.sha256(json.dumps([pos, neg]).encode()).hexdigest()[:16]
         system = spec.brief.format(concept=c) if spec.brief else None
         pc, nc = _convs(chat, spec.format, pos, c, system), _convs(chat, spec.format, neg, None, system)
+        ps, ns = ([read_span(spec.span, chat.tokenizer, x.ids, x.segments[-1].content_abs) for x in cs]
+                  for cs in (pc, nc))
         for kind in spec.kinds:
             fam, _ = split_kind(kind)
             info = PROBE_KINDS.get(fam)
             pool = "tokens" if info.tokens else "mean"
             t0 = time.perf_counter()
-            P = _read(reader, pc, spec.layers, pool, spec.view)
-            N = _read(reader, nc, spec.layers, pool, spec.view)
+            P = _read(reader, pc, spec.layers, pool, spec.view, ps)
+            N = _read(reader, nc, spec.layers, pool, spec.view, ns)
             t1 = time.perf_counter()
             name = spec.name_template.format(concept=c, kind=kind)
             out = fit_probe(kind, P, N, layers=list(spec.layers), pool=pool, concept=c, gate=spec.gate, name=name,
-                            seed=derive(seed, "fit", name) & 0x7FFFFFFF, **run_kw)
+                            span=spec.span, seed=derive(seed, "fit", name) & 0x7FFFFFFF, **run_kw)
             t2 = time.perf_counter()
             row = {"event": "fit", "concept": c, "kind": kind, "trigger": "bank", "scope": "run", "attempt": 0,
                    "n_pos": len(pos), "n_neg": len(neg), "data_hash": data_hash, "layers": list(spec.layers),

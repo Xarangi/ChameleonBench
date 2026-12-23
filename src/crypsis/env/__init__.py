@@ -14,7 +14,7 @@ from crypsis.env.judge import Correct, Judge, MinChars, PropertyForm, TaskCheck
 from crypsis.env.reward import CheckPassed, Evade, Length, Pass, Reward
 from crypsis.env.rollout import hf_generate, rollout
 from crypsis.env.fitdata import ForkRefit, Forks
-from crypsis.env.formats import Format
+from crypsis.env.formats import Format, Prompted
 from crypsis.env.gate import PassGate
 from crypsis.env.initial import BasePanel, ForkFit, SwitchFork
 from crypsis.env.kinds import Fixed, Mix, Standing, Thompson, Uniform
@@ -26,5 +26,6 @@ __all__ = ["Adversary", "BaseBank", "CheckPassed", "Correct", "Env", "EpisodeSta
            "Judge", "NoFeedback", "Length", "MinChars", "Pass", "PropertyForm", "RandomCoin", "Real", "Reward",
            "Scenario", "ScenarioHooks", "SingleTurn", "TaskCheck", "episode_cond", "Static", "StepOut", "hf_generate", "rollout",
            "BasePanel", "Budget", "EveryK", "Fixed", "ForkFit", "ForkRefit", "Forks", "Format", "MultiTurn", "OnCatch",
+           "Prompted",
            "OnPass", "PassGate", "PerBatch", "SwitchFork", "Uniform",
            "BatchFit", "ConceptThompson", "DetectorBuffer", "Mix", "Ramp", "Standing", "StandingDetector", "Thompson"]

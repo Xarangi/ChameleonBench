@@ -14,6 +14,7 @@ import torch
 
 from crypsis.core.records import MonitorScore, ReadRequest, Verdict
 from crypsis.env.state import Nested
+from crypsis.probes.spans import probe_span
 
 if TYPE_CHECKING:
     from crypsis.env.core import EpisodeState
@@ -180,8 +181,10 @@ class Judge(Nested):
         Identical requests are read once."""
 
         reqs: dict[tuple, ReadRequest] = {}
-        for _ep, _t, _prop, ids, span, probes in items:
-            for p in probes:
+        spans: list[list] = []  # what each probe of each item reads
+        for _ep, _t, _prop, ids, content, probes in items:
+            spans.append([probe_span(p, env, ids, content) for p in probes])
+            for p, span in zip(probes, spans[-1], strict=True):
                 for view, hid in p.needs():
                     k = (ids, span, view, hid)
                     if k not in reqs:
@@ -190,9 +193,9 @@ class Judge(Nested):
         results = env.reader.read([reqs[k] for k in keys], grad=False) if keys else []
         got = dict(zip(keys, results, strict=True))
         out = []
-        for _ep, _t, _prop, ids, span, probes in items:
+        for (_ep, _t, _prop, ids, _content, probes), read in zip(items, spans, strict=True):
             row = []
-            for p in probes:
+            for p, span in zip(probes, read, strict=True):
                 reads: dict[str, dict[int, Any]] = {}
                 for view, hid in p.needs():
                     res = got[(ids, span, view, hid)]

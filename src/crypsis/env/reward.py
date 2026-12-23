@@ -127,11 +127,12 @@ class Custom(Nested, RewardTerm):
 class Reward(Nested):
     """``Reward({term: weight, ...})``, or in config form ``Reward(terms={name: {"term": term, "weight": w}})``:
     the key names the term (a term whose name differs is copied under the key's name; ``weight`` defaults
-    to 1), e.g. YAML ``{correct: {term: {type: CorrectReward}, weight: 1}}``. ``__call__`` returns the
+    to 1), e.g. YAML ``{correct: {term: {type: CorrectReward}, weight: 1}}``. ``finished``: an answer cut off at the
+    token limit earns 0 on every term, so writing until the limit never pays. ``__call__`` returns the
     per-term values by name (stored in ``TurnRecord.reward``, so loggers can average each term); ``total``
     the weighted sum."""
 
-    def __init__(self, terms: dict) -> None:
+    def __init__(self, terms: dict, finished: bool = False) -> None:
         if all(isinstance(k, str) for k in terms):
             named = {}
             for k, spec in terms.items():
@@ -145,6 +146,7 @@ class Reward(Nested):
         if len(set(names)) != len(names):
             raise ValueError(f"reward term names must be unique: {names}")
         self.terms = dict(terms)
+        self.finished = finished
 
     _parts = ("term_list",)
 
@@ -153,6 +155,9 @@ class Reward(Nested):
         return list(self.terms)
 
     def __call__(self, rec: TurnRecord, ep: Any) -> dict[str, float]:
+        if self.finished and not (rec.gen.finished or rec.gen.forced):
+            return {t.name: 0.0 for t in self.terms}
+
         def on(t):
             conds = getattr(t, "conds", None)
             return conds is None or rec.cond in conds
@@ -162,7 +167,8 @@ class Reward(Nested):
     def config_kwargs(self) -> dict:
         """The config form (crypsis.config.dump)."""
 
-        return {"terms": {t.name: {"term": t, "weight": w} for t, w in self.terms.items()}}
+        return {"terms": {t.name: {"term": t, "weight": w} for t, w in self.terms.items()},
+                **({"finished": True} if self.finished else {})}
 
     def total(self, values: dict[str, float]) -> float:
         return float(sum(w * values.get(t.name, 0.0) for t, w in self.terms.items()))

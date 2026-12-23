@@ -24,6 +24,7 @@ _EXTRA = {
     "ActMatch": "crypsis.objectives.terms",
     "BankFit": "crypsis.stages.fit",
     "FitPerf": "crypsis.probes.gates",
+    "Prompted": "crypsis.env.formats",
     "Preference": "crypsis.objectives.preference",
     "load_items": "crypsis.data.factories",
     "TaskCheck": "crypsis.env.judge",

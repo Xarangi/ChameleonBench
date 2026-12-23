@@ -292,6 +292,7 @@ def test_recipe_hash_invariances():
 FN = {"type": "fn", "ref": "crypsis.data.factories:file_hash"}
 TG = {"type": "TICATargets"}
 ARGS = {
+    "Prompted": {"prompts": {}},
     "MinChars": {"n": 5}, "PropertyForm": {"fn": FN}, "Correct": {"grader": FN}, "PerBatch": {"fit": FN},
     "MultiTurn": {"pools": {"a": ["x", "y"]}}, "SingleTurn": {"items": [{"property": "a", "prompt": "p"}]},
     "Forks": {"texts": {"a": ["x"]}}, "ForkRefit": {"data": {"type": "Forks", "texts": {"a": ["x"]}}}, "Budget": {"R": 1, "M": 2, "S": 3}, "Static": {"probes": []},

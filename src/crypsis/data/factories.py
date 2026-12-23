@@ -163,11 +163,12 @@ def _bank_placeholder(kw: dict, node: str) -> Placeholder:
 
 @factory(members=True, placeholder=_bank_placeholder)
 def load_bank(path: str, layers: str | Sequence[int] | None = None, expect_hash: str | None = None,
-              held_out: bool | None = False):
+              held_out: bool | None = False, also: Sequence[str] = ()):
     """A `crypsis.probes.facade.ProbeBank` from its directory (a crypsis bank or an old MonitorPool directory).
 
     ``held_out``: False = without the entries marked held out (they must not judge, or be trained against), True =
-    only those (e.g. for a `Panel`), None = all.
+    only those (e.g. for a `Panel`), None = all. ``also``: more bank directories, joined to this one (probe names must
+    differ).
 
     A research base-probe directory (scripts/l1_fit.py: bank_L<k>.npz + quality.json, no manifest) needs
     ``layers``, as research ``probes.pool_layers``: "primary" (quality.json's primary_layer), "all" (primary
@@ -195,6 +196,10 @@ def load_bank(path: str, layers: str | Sequence[int] | None = None, expect_hash:
             bank.entries = [e for e in bank.entries if bool(e.held_out) == held_out]
             if not bank.entries:
                 raise ValueError(f"{path}: no probes with held_out={held_out}")
+        for other in also:
+            for e in load_bank(other, held_out=held_out).entries:
+                for q in e.probes:
+                    bank.add(q, round=e.round, family=e.family, held_out=e.held_out)
         return bank
     if layers is None:
         raise ValueError(f"{path} holds research bank_L<k>.npz files (layers {sorted(level1)}): set "

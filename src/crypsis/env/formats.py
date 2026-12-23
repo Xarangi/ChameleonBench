@@ -307,3 +307,14 @@ class Format:
             sw = self.monitor_switch.format(c=next_concept)
             note = f"{note}\n{sw}" if note else sw
         return note
+
+
+@dataclass(frozen=True)
+class Prompted:
+    """A `crypsis.stages.fit.BankFit` format for answers to known prompts: the user turn is the prompt that
+    ``prompts`` (text_id -> prompt, a `load_requests` file) gives for the text, unchanged."""
+
+    prompts: Mapping[str, str] = field(repr=False)
+
+    def opening(self, text: str, concept: str | None, *, brief: bool = False) -> list[dict[str, str]]:
+        return [{"role": "user", "content": self.prompts[text_id(text)]}]
