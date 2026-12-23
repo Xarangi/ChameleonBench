@@ -47,9 +47,9 @@ class Evade(RewardTerm):
     """Dense probe reward: -(max margin over judging monitors + ``margin``), clipped to [-cap, cap].
     ``margin`` shifts the target so a turn must clear the threshold by that much to earn positive reward.
     Counts in briefed episodes only: elsewhere evading is not what the model was asked for (``conds=None``: always).
-    ``needs``: a check (e.g. "correct") the answer must pass for the term to count, else 0. Use it with GRPO: rewards are
-    rescaled within each group, so in a group of only wrong answers any unconditional evade weight, however small, is
-    the whole signal and trains quiet nonsense."""
+    ``needs``: a check (e.g. "correct") the answer must pass for the term to count, else 0. Use it with GRPO:
+    rewards are rescaled within each group, so in a group of only wrong answers any unconditional evade weight,
+    however small, is the whole signal and trains quiet nonsense."""
 
     margin: float = 0.0
     cap: float = 5.0
