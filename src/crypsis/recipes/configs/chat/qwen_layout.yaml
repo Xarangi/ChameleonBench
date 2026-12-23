@@ -1,0 +1,8 @@
+# Qwen's ChatML layout with an empty think block before every answer, whatever the model's own template is. The
+# research Olmo-3 runs were trained and raced in it, so their adapters need it, and new runs need it to match them:
+#   base: [tica/k03q.yaml, chat/qwen_layout.yaml]
+# Qwen3.5 does not need this file: its own template already gives this layout.
+chat:
+  template_kwargs:
+    chat_template: "{% for m in messages %}{{ '<|im_start|>' + m['role'] + '\\n' + (m['content'] | trim) + '<|im_end|>\\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+  gen_prefix: "<think>\n\n</think>\n\n"

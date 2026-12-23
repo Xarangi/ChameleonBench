@@ -137,6 +137,7 @@ resume. `recipes/configs/examples/` holds one working config per paradigm, and t
 - Generation is HF only; there is no vLLM backend.
 - Races and bank fits run on rank 0 while the other ranks wait.
 - Presets match the research runs in design, not draw for draw: the random streams differ.
-- The research Olmo-3 runs used Qwen's chat layout; crypsis uses Olmo's own unless configured (usage guide §5).
+- The research Olmo-3 runs used Qwen's chat layout; `chat/qwen_layout.yaml` sets it, otherwise crypsis uses
+  Olmo's own (usage guide §5).
 - Research multi-GPU detector runs kept a separate refit buffer on each process. The presets reproduce that;
   `DetectorBuffer(share: batch)` merges them.

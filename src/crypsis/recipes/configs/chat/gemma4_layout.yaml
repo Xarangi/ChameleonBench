@@ -1,0 +1,5 @@
+# The research Gemma-4 layout: its own template, with an empty thought block before every answer.
+#   base: [tica/k03q.yaml, chat/gemma4_layout.yaml]
+chat:
+  template_kwargs: {enable_thinking: false}
+  gen_prefix: "<|channel>thought\n<channel|>"
